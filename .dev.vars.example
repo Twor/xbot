@@ -1,0 +1,15 @@
+# Admin email/password allowlist (only this email can sign up or sign in)
+ADMIN_EMAIL=admin@example.com
+ADMIN_PASSWORD=change-me-at-least-8-chars
+
+# Better Auth session signing secret (32+ random bytes hex/base64)
+BETTER_AUTH_SECRET=replace-with-32-byte-random-secret
+BETTER_AUTH_URL=http://localhost:5173
+
+# AES-GCM key for encrypting social channel OAuth tokens in D1 (64 hex chars = 32 bytes)
+TOKEN_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+# Optional default OpenAI-compatible AI endpoint fallback (can also be configured in Console UI)
+AI_BASE_URL=https://api.openai.com/v1
+AI_API_KEY=
+AI_MODEL=gpt-4.1-mini

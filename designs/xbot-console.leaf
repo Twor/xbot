@@ -1,0 +1,1440 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>OmniPost / XBot 多平台自动发布管理后台（方案 1）</title>
+<style data-leaf-tokens>
+  :root {
+    --bg-canvas: #060608;
+    --bg-panel: #0f1014;
+    --bg-panel-elevated: #15171e;
+    --bg-card: #0a0b0e;
+    --bg-card-active: #121622;
+    --bg-input: #07080a;
+    --bg-pill: #1b1d24;
+    --bg-overlay: rgba(4, 5, 8, 0.72);
+
+    --border-subtle: #1b1d24;
+    --border-default: #252831;
+    --border-strong: #353946;
+    --border-accent: #4a8af4;
+
+    --fg-primary: #f1f3f7;
+    --fg-secondary: #9ca0ae;
+    --fg-muted: #636775;
+
+    --accent-blue: #4a8af4;
+    --accent-blue-bright: #60a5fa;
+    --accent-blue-bg: #112442;
+    --accent-blue-border: #1e3f73;
+
+    --accent-green: #4ade80;
+    --accent-green-bg: #113621;
+    --accent-green-border: #1c5735;
+
+    --accent-amber: #f59e0b;
+    --accent-amber-bright: #fbbf24;
+    --accent-amber-bg: #38240a;
+    --accent-amber-border: #5c3b10;
+
+    --accent-orange: #f97316;
+    --accent-purple: #a78bfa;
+    --accent-purple-bg: #23183d;
+    --accent-purple-border: #3e2a6d;
+
+    --accent-red: #f87171;
+    --accent-red-bg: #391217;
+    --accent-red-border: #5e1d25;
+
+    --font-mono: "JetBrains Mono", "SF Mono", "Menlo", "PingFang SC", "Noto Sans SC", monospace;
+    --text-xs: 11px;
+    --text-sm: 12px;
+    --text-base: 13px;
+    --text-md: 14px;
+    --text-lg: 15px;
+
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+  }
+</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  :root, body {
+    font-family: var(--font-mono);
+    background: var(--bg-canvas);
+    color: var(--fg-primary);
+    font-size: var(--text-base);
+    line-height: 1.45;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    height: 100%;
+    background: var(--bg-canvas);
+    position: relative;
+    overflow: hidden;
+  }
+
+  /* Top Bar */
+  .topbar {
+    height: 44px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 var(--space-4);
+    flex-shrink: 0;
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-weight: 700;
+    font-size: var(--text-md);
+    letter-spacing: 0.04em;
+    color: var(--fg-primary);
+    margin-right: 4px;
+  }
+
+  .brand-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-xs);
+    background: var(--fg-primary);
+    color: var(--bg-canvas);
+    font-weight: 700;
+    font-size: var(--text-sm);
+  }
+
+  .channel-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-pill);
+    font-size: var(--text-xs);
+    color: var(--fg-secondary);
+  }
+
+  .channel-pill.active {
+    border-color: var(--accent-blue-border);
+    background: var(--bg-card-active);
+    color: var(--fg-primary);
+  }
+
+  .channel-pill.muted {
+    color: var(--fg-muted);
+    border-style: dashed;
+  }
+
+  .dot-live {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-green);
+  }
+
+  .dot-off {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    background: var(--fg-muted);
+  }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    font-size: var(--text-xs);
+    color: var(--fg-secondary);
+  }
+
+  .stat-kv strong {
+    color: var(--fg-primary);
+    font-weight: 600;
+  }
+
+  .btn-top {
+    padding: 5px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-blue);
+    color: var(--fg-primary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    border: 1px solid var(--accent-blue-bright);
+  }
+
+  .btn-top-ghost {
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-card);
+    color: var(--accent-amber);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    border: 1px solid var(--border-default);
+  }
+
+  /* Workspace */
+  .workspace {
+    display: grid;
+    grid-template-columns: 282px 1fr;
+    gap: var(--space-4);
+    padding: var(--space-3) var(--space-4) var(--space-4);
+    flex: 1;
+    min-height: 0;
+  }
+
+  /* Left Sidebar */
+  .sidebar {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow: hidden;
+  }
+
+  /* Platform Switcher inside Sidebar (solves multi-platform vertical overflow) */
+  .platform-tabs {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    padding: 3px;
+    gap: 3px;
+  }
+
+  .p-tab {
+    text-align: center;
+    font-size: 11px;
+    padding: 5px 2px;
+    border-radius: var(--radius-xs);
+    color: var(--fg-muted);
+    font-weight: 600;
+  }
+
+  .p-tab.active {
+    background: var(--accent-blue-bg);
+    color: var(--accent-blue-bright);
+    border: 1px solid var(--accent-blue-border);
+  }
+
+  .p-tab.enabled {
+    color: var(--fg-secondary);
+  }
+
+  .settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .section-heading {
+    font-size: var(--text-xs);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--fg-secondary);
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .section-heading.accent-blue {
+    color: var(--accent-blue);
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .field-label {
+    font-size: var(--text-xs);
+    color: var(--fg-secondary);
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .field-hint {
+    color: var(--fg-muted);
+  }
+
+  .input-row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-2);
+  }
+
+  .input-box {
+    height: 34px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--fg-primary);
+  }
+
+  .stepper {
+    font-size: 8px;
+    line-height: 1;
+    color: var(--fg-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    background: var(--bg-pill);
+    padding: 2px 4px;
+    border-radius: 3px;
+  }
+
+  .btn-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 2px;
+  }
+
+  .btn {
+    height: 35px;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    border: 1px solid var(--border-default);
+    background: var(--bg-card);
+    color: var(--fg-primary);
+    gap: 6px;
+  }
+
+  .btn.primary {
+    background: var(--accent-blue);
+    border-color: var(--accent-blue-bright);
+    color: var(--fg-primary);
+  }
+
+  .btn.amber {
+    color: var(--accent-amber);
+  }
+
+  .channel-status-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .channel-status-row {
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: var(--text-xs);
+  }
+
+  /* Right Multi-Platform Pipeline Stage */
+  .pipelines {
+    display: flex;
+    flex-direction: column;
+    gap: 13px;
+    min-height: 0;
+  }
+
+  .pipeline-row {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .pipeline-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+  }
+
+  .pipeline-title {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--text-sm);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--fg-secondary);
+    text-transform: uppercase;
+  }
+
+  .p-glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .p-glyph.x { background: #18191f; color: var(--fg-primary); border: 1px solid var(--border-default); }
+  .p-glyph.in { background: var(--accent-blue-bg); color: var(--accent-blue-bright); border: 1px solid var(--accent-blue-border); }
+  .p-glyph.th { background: var(--accent-purple-bg); color: var(--accent-purple); border: 1px solid var(--accent-purple-border); }
+  .p-glyph.blog { background: var(--accent-amber-bg); color: var(--accent-orange); border: 1px solid var(--accent-amber-border); }
+
+  .pipeline-metrics {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: var(--text-xs);
+    color: var(--fg-secondary);
+  }
+
+  .pipeline-metrics strong {
+    color: var(--fg-primary);
+    font-weight: 700;
+  }
+
+  .lanes-3 {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: var(--space-3);
+    flex: 1;
+    min-height: 0;
+  }
+
+  .lane {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .lane-header {
+    padding: 9px 13px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+
+  .lane-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--fg-primary);
+  }
+
+  .lane-sub {
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+    font-weight: 400;
+    margin-left: 5px;
+  }
+
+  .count-pill {
+    background: var(--bg-pill);
+    color: var(--fg-secondary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    padding: 2px 9px;
+    border-radius: var(--radius-pill);
+  }
+
+  .lane-body {
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .item-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .item-card.selected {
+    background: var(--bg-card-active);
+    border-color: var(--border-accent);
+  }
+
+  .item-card.error {
+    border-color: var(--accent-red-border);
+  }
+
+  .card-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    font-size: var(--text-xs);
+  }
+
+  .handle {
+    color: var(--accent-blue);
+    font-weight: 600;
+  }
+
+  .source-tag {
+    color: var(--accent-orange);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .sync-tag {
+    color: var(--accent-purple);
+    font-weight: 600;
+    font-size: 10px;
+    background: var(--accent-purple-bg);
+    border: 1px solid var(--accent-purple-border);
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+  }
+
+  .time-ago {
+    color: var(--fg-muted);
+    font-size: var(--text-xs);
+  }
+
+  .badge {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    text-transform: uppercase;
+  }
+
+  .badge.posted {
+    background: var(--accent-green-bg);
+    color: var(--accent-green);
+    border: 1px solid var(--accent-green-border);
+  }
+
+  .badge.queued {
+    background: var(--accent-blue-bg);
+    color: var(--accent-blue-bright);
+    border: 1px solid var(--accent-blue-border);
+  }
+
+  .badge.generated {
+    background: var(--accent-amber-bg);
+    color: var(--accent-amber-bright);
+    border: 1px solid var(--accent-amber-border);
+  }
+
+  .badge.failed {
+    background: var(--accent-red-bg);
+    color: var(--accent-red);
+    border: 1px solid var(--accent-red-border);
+  }
+
+  .card-text {
+    font-size: var(--text-sm);
+    color: var(--fg-primary);
+    line-height: 1.42;
+  }
+
+  .card-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 2px;
+    font-size: var(--text-xs);
+    color: var(--fg-muted);
+  }
+
+  .mini-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mini-btn {
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-panel);
+    color: var(--fg-secondary);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .mini-btn.primary {
+    color: var(--accent-blue-bright);
+    border-color: var(--accent-blue-border);
+  }
+
+  .mini-btn.approve {
+    color: var(--accent-green);
+    border-color: var(--accent-green-border);
+  }
+
+  .mini-btn.retry {
+    color: var(--accent-red);
+    border-color: var(--accent-red-border);
+  }
+
+  /* Slide-over Multi-Platform Composer Drawer */
+  .backdrop {
+    position: absolute;
+    inset: 44px 0 0 0;
+    background: var(--bg-overlay);
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .drawer {
+    width: 720px;
+    height: 100%;
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border-strong);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .drawer-header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .drawer-body {
+    padding: 16px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    flex: 1;
+    overflow: hidden;
+  }
+
+  .target-channels {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .target-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .target-card.checked {
+    border-color: var(--border-accent);
+    background: var(--bg-card-active);
+  }
+
+  .target-card.editing {
+    border-color: var(--accent-blue-bright);
+    box-shadow: inset 0 0 0 1px var(--accent-blue-bright);
+  }
+
+  .editor-split {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .editor-box {
+    background: var(--bg-input);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .preview-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .drawer-footer {
+    padding: 13px 20px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-card);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* Artboard 3: Channel Adapters Grid */
+  .adapters-page {
+    padding: 24px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    flex: 1;
+  }
+
+  .adapters-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+
+  .adapter-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .adapter-card.active {
+    border-color: var(--accent-blue-border);
+  }
+</style>
+</head>
+<body>
+
+<!-- ===================================================================== -->
+<!-- ARTBOARD 1: 多平台自动发布总控台（1:1 还原参考图每行一个平台结构）     -->
+<!-- ===================================================================== -->
+<leaf-artboard id="multi-platform-console" name="1 · 多平台自动发布总控台（X 主力 + 多平台横向流水线）" group="方案 1 · 多平台流水线架构" width="1480" height="980">
+  <div class="shell" data-name="Multi-Platform Console Shell">
+    <!-- Top Bar -->
+    <header class="topbar" data-name="Top Navigation Bar">
+      <div class="topbar-left">
+        <div class="brand" data-name="Brand Title">
+          <span class="brand-mark">𝕏</span>
+          <span>XBOT // OMNI-CHANNEL</span>
+        </div>
+        <div class="channel-pill active" data-name="X Channel Pill">
+          <span class="dot-live"></span>
+          <span>𝕏 @angus_ai</span>
+        </div>
+        <div class="channel-pill active" data-name="LinkedIn Channel Pill">
+          <span class="dot-live"></span>
+          <span>in Angus Dev</span>
+        </div>
+        <div class="channel-pill" data-name="Threads Channel Pill">
+          <span class="dot-live"></span>
+          <span>@ Threads</span>
+        </div>
+        <div class="channel-pill muted" data-name="Add Platform Pill">
+          <span>＋ 接入新平台 (小红书 / Telegram / Blog)</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span class="stat-kv">WORKER: <strong style="color: var(--accent-green);">ONLINE</strong></span>
+        <span class="stat-kv">今日全平台已发: <strong>15 / 32</strong></span>
+        <div class="btn-top-ghost" data-name="Global Pause Button">⏸ 全局暂停</div>
+        <div class="btn-top" data-name="New Omni Post Button">＋ 新建多平台内容</div>
+      </div>
+    </header>
+
+    <!-- Workspace -->
+    <div class="workspace" data-name="Main Workspace">
+      <!-- Left Settings Rail -->
+      <aside class="sidebar" data-name="Platform Settings Sidebar">
+        <!-- Platform Switcher prevents infinite sidebar scrolling when 4+ platforms exist -->
+        <div style="display: flex; flex-direction: column; gap: 6px;" data-name="Sidebar Platform Switcher">
+          <span class="field-label"><span>切换平台独立参数</span><span class="field-hint">3 已启用</span></span>
+          <div class="platform-tabs">
+            <div class="p-tab active">𝕏 X</div>
+            <div class="p-tab enabled">in 领英</div>
+            <div class="p-tab enabled">@ 串文</div>
+            <div class="p-tab">⚙ 全局</div>
+          </div>
+        </div>
+
+        <!-- Active Platform Settings: X / TWITTER -->
+        <div class="settings-group" data-name="X Twitter Settings">
+          <div class="section-heading">
+            <span>X / TWITTER SETTINGS</span>
+            <span style="color: var(--accent-green); font-size: 10px;">● RUNNING</span>
+          </div>
+
+          <div class="field" data-name="Post Interval">
+            <div class="field-label">
+              <span>Post Interval (minutes)</span>
+              <span class="field-hint">随机抖动</span>
+            </div>
+            <div class="input-row-2">
+              <div class="input-box"><span>15</span><span class="stepper">▲<br>▼</span></div>
+              <div class="input-box"><span>30</span><span class="stepper">▲<br>▼</span></div>
+            </div>
+          </div>
+
+          <div class="field" data-name="Posts Per Day">
+            <div class="field-label"><span>Posts Per Day (X 每日上限)</span></div>
+            <div class="input-box"><span>24</span><span class="stepper">▲<br>▼</span></div>
+          </div>
+
+          <div class="field" data-name="Minimum Score">
+            <div class="field-label"><span>Minimum Score (自动放行阈值)</span></div>
+            <div class="input-box"><span>80</span><span class="stepper">▲<br>▼</span></div>
+          </div>
+
+          <div class="field" data-name="Scrape Schedule">
+            <div class="field-label"><span>Scrape Schedule (cron)</span></div>
+            <div class="input-box"><span>0 */2 * * *</span></div>
+          </div>
+
+          <div class="field" data-name="Auto Crosspost Rule">
+            <div class="field-label"><span>多平台联动策略</span></div>
+            <div class="input-box" style="font-size: var(--text-xs); font-weight: 500;">
+              <span>≥88分自动改写派生至 LinkedIn</span>
+              <span style="color: var(--fg-muted);">▾</span>
+            </div>
+          </div>
+
+          <div class="btn-stack" data-name="X Action Buttons">
+            <div class="btn primary">Save X Settings</div>
+            <div class="btn">Run Scrape Now</div>
+            <div class="btn amber">Clear Old Tweets</div>
+          </div>
+        </div>
+
+        <!-- Multi-Platform Quick Status Summary (replaces clipped stacked forms) -->
+        <div class="settings-group" data-name="Other Platforms Overview">
+          <div class="section-heading accent-blue">
+            <span>MULTI-PLATFORM CHANNELS</span>
+            <span style="font-size: 10px; color: var(--fg-muted);">点击切换</span>
+          </div>
+          <div class="channel-status-list">
+            <div class="channel-status-row">
+              <span><strong>𝕏 Twitter</strong> · 24/day</span>
+              <span style="color: var(--accent-green);">队列 6 条</span>
+            </div>
+            <div class="channel-status-row">
+              <span><strong>in LinkedIn</strong> · 4/day</span>
+              <span style="color: var(--accent-blue-bright);">队列 3 条</span>
+            </div>
+            <div class="channel-status-row">
+              <span><strong>@ Threads</strong> · 6/day</span>
+              <span style="color: var(--accent-purple);">队列 2 条</span>
+            </div>
+            <div class="channel-status-row" style="color: var(--fg-muted);">
+              <span><strong>B Blog / Webhook</strong></span>
+              <span>待开启 →</span>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Right Stage: 1 Row Per Platform (Matches Reference Screenshot Architecture) -->
+      <main class="pipelines" data-name="Platform Pipeline Rows">
+
+        <!-- ROW 1: X / TWITTER -->
+        <section class="pipeline-row" data-name="Platform Row 1 - X Twitter">
+          <div class="pipeline-header">
+            <div class="pipeline-title">
+              <span class="p-glyph x">𝕏</span>
+              <span>X / TWITTER · 主力首发流水线</span>
+            </div>
+            <div class="pipeline-metrics">
+              <span>Scraped: <strong>27</strong></span>
+              <span>Queued: <strong>6</strong></span>
+              <span>Posted: <strong>10</strong></span>
+            </div>
+          </div>
+
+          <div class="lanes-3">
+            <!-- X Col 1 -->
+            <div class="lane" data-name="X Scraped Sources">
+              <div class="lane-header">
+                <div><span class="lane-title">Tweets &amp; Feeds</span><span class="lane-sub">素材抓取</span></div>
+                <span class="count-pill">27</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">@karpathy</span>
+                    <span class="time-ago">SCORE 94 · 25m ago</span>
+                  </div>
+                  <p class="card-text">The hottest new programming language is still English, but context engineering is quietly becoming the real compiler optimization pass...</p>
+                </article>
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">@0x_Discover</span>
+                    <span class="time-ago">SCORE 85 · 1h ago</span>
+                  </div>
+                  <p class="card-text">🚨 BREAKING: Open-weight coding models just crossed 78% on SWE-bench Verified with 4x lower inference cost.</p>
+                </article>
+              </div>
+            </div>
+
+            <!-- X Col 2 -->
+            <div class="lane" data-name="X Post Queue">
+              <div class="lane-header">
+                <div><span class="lane-title">Post Queue</span><span class="lane-sub">X 待发队列</span></div>
+                <span class="count-pill">6</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card selected">
+                  <div class="card-meta">
+                    <div style="display: flex; align-items: center; gap: 6px;">
+                      <span class="handle">@angus_ai</span>
+                      <span class="sync-tag">⇄ 已派生 in / @</span>
+                    </div>
+                    <span class="badge queued">IN 14M</span>
+                  </div>
+                  <p class="card-text">Prompting 只是写语法，Context Engineering 才是真正的编译器优化。把 50KB 脏上下文裁到 4KB 高信噪比输入，效果往往胜过换更贵的模型。</p>
+                  <div class="card-footer">
+                    <span>146/280 · Score 94</span>
+                    <div class="mini-actions">
+                      <span class="mini-btn primary">多平台编辑</span>
+                      <span class="mini-btn approve">立即发</span>
+                    </div>
+                  </div>
+                </article>
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">Reply → @levelsio</span>
+                    <span class="badge generated">REVIEW · 78分</span>
+                  </div>
+                  <p class="card-text">Next.js + Postgres + one background worker process on a VPS. Zero Redis, ships in hours.</p>
+                </article>
+              </div>
+            </div>
+
+            <!-- X Col 3 -->
+            <div class="lane" data-name="X Posted History">
+              <div class="lane-header">
+                <div><span class="lane-title">Posted</span><span class="lane-sub">X 已发布</span></div>
+                <span class="count-pill">10</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">@angus_ai</span>
+                    <span class="badge posted">POSTED</span>
+                  </div>
+                  <p class="card-text">Shipped our lightweight Postgres job queue for scheduled omni-channel posting — SKIP LOCKED handles concurrency cleanly.</p>
+                  <div class="card-footer"><span>42m ago · ♥ 38 · ↻ 7</span><span>x.com ↗</span></div>
+                </article>
+                <article class="item-card error">
+                  <div class="card-meta">
+                    <span style="color: var(--accent-red); font-weight: 600;">HTTP 504 · 防重锁定</span>
+                    <span class="badge failed">UNKNOWN</span>
+                  </div>
+                  <p class="card-text">网络超时结果未确认，已阻止盲目重发，点击核验状态。</p>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ROW 2: LINKEDIN (Platform Pipeline 2) -->
+        <section class="pipeline-row" data-name="Platform Row 2 - LinkedIn">
+          <div class="pipeline-header">
+            <div class="pipeline-title">
+              <span class="p-glyph in">in</span>
+              <span>LINKEDIN · 深度长帖流水线（支持从 X 高分推文自动扩写）</span>
+            </div>
+            <div class="pipeline-metrics">
+              <span>Discovered: <strong>12</strong></span>
+              <span>Queued: <strong>3</strong></span>
+              <span>Posted: <strong>4</strong></span>
+            </div>
+          </div>
+
+          <div class="lanes-3">
+            <div class="lane" data-name="LinkedIn Sources">
+              <div class="lane-header">
+                <div><span class="lane-title">News &amp; X Sync</span><span class="lane-sub">资讯与联动</span></div>
+                <span class="count-pill">12</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="sync-tag">FROM 𝕏 #Q-104 (94分)</span>
+                    <span class="time-ago">20m ago</span>
+                  </div>
+                  <p class="card-text">已从 X 待发高分推文「Context Engineering 编译器优化」捕获，自动扩写职场架构深度帖...</p>
+                </article>
+              </div>
+            </div>
+
+            <div class="lane" data-name="LinkedIn Generated Posts">
+              <div class="lane-header">
+                <div><span class="lane-title">Generated Posts</span><span class="lane-sub">领英待发</span></div>
+                <span class="count-pill">3</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">LinkedIn Long-form (680字)</span>
+                    <span class="badge queued">17:30 发送</span>
+                  </div>
+                  <p class="card-text">Why most engineering teams are optimizing the wrong layer of their LLM stack: Prompt templates are syntax; Context Engineering is the compiler pass...</p>
+                </article>
+              </div>
+            </div>
+
+            <div class="lane" data-name="LinkedIn Posted">
+              <div class="lane-header">
+                <div><span class="lane-title">Posted</span><span class="lane-sub">领英已发布</span></div>
+                <span class="count-pill">4</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="handle">Angus Dev</span>
+                    <span class="badge posted">POSTED</span>
+                  </div>
+                  <p class="card-text">3 lessons from replacing a 5-container microservice queue with a single Postgres SKIP LOCKED worker in production...</p>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ROW 3: THREADS / BLOG / EXTENSIBLE CHANNEL -->
+        <section class="pipeline-row" data-name="Platform Row 3 - Threads and Blog">
+          <div class="pipeline-header">
+            <div class="pipeline-title">
+              <span class="p-glyph th">@</span>
+              <span>THREADS / BLOG · 同步分发与长文归档流水线</span>
+            </div>
+            <div class="pipeline-metrics">
+              <span>Synced: <strong>8</strong></span>
+              <span>Generated: <strong>2</strong></span>
+              <span>Published: <strong>1</strong></span>
+            </div>
+          </div>
+
+          <div class="lanes-3">
+            <div class="lane" data-name="Threads Topics">
+              <div class="lane-header">
+                <div><span class="lane-title">Cross-Post Pool</span><span class="lane-sub">多端素材池</span></div>
+                <span class="count-pill">8</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span class="source-tag">HACKER NEWS · SQLITE 3.51</span>
+                    <span class="time-ago">2h ago</span>
+                  </div>
+                  <p class="card-text">SQLite 3.51 concurrent WAL improvements cutting write lock contention by 60% in local-first apps.</p>
+                </article>
+              </div>
+            </div>
+
+            <div class="lane" data-name="Threads Generated">
+              <div class="lane-header">
+                <div><span class="lane-title">Generated Drafts</span><span class="lane-sub">待发草稿</span></div>
+                <span class="count-pill">2</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span style="color: var(--accent-purple); font-weight: 600;">Threads 500字口语版</span>
+                    <span class="badge generated">GENERATED</span>
+                  </div>
+                  <p class="card-text">SQLite 3.51 这次更新太猛了，并发写入锁冲突直接砍了 60%，独立开发做单机部署真的越来越爽...</p>
+                </article>
+              </div>
+            </div>
+
+            <div class="lane" data-name="Threads Published">
+              <div class="lane-header">
+                <div><span class="lane-title">Published</span><span class="lane-sub">已发布</span></div>
+                <span class="count-pill">1</span>
+              </div>
+              <div class="lane-body">
+                <article class="item-card">
+                  <div class="card-meta">
+                    <span style="color: var(--accent-purple); font-weight: 600;">@angus_threads</span>
+                    <span class="badge posted">POSTED</span>
+                  </div>
+                  <p class="card-text">把每天刷资讯+写推的流程自动化以后，每周省出 5 个小时写核心代码，分享一下我的极简工作流...</p>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+
+      </main>
+    </div>
+  </div>
+</leaf-artboard>
+
+
+<!-- ===================================================================== -->
+<!-- ARTBOARD 2: 一源多发 · 多平台自适应改写与独立排期抽屉                 -->
+<!-- ===================================================================== -->
+<leaf-artboard id="multi-platform-composer" name="2 · 多平台内容编辑器（一条素材 → AI 按各平台字数/调性自动派生）" group="方案 1 · 多平台流水线架构" width="1480" height="980">
+  <div class="shell" data-name="Composer Drawer Shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand"><span class="brand-mark">𝕏</span><span>XBOT // OMNI-CHANNEL</span></div>
+        <div class="channel-pill active"><span class="dot-live"></span><span>𝕏 @angus_ai</span></div>
+        <div class="channel-pill active"><span class="dot-live"></span><span>in Angus Dev</span></div>
+        <div class="channel-pill"><span class="dot-live"></span><span>@ Threads</span></div>
+      </div>
+      <div class="topbar-right">
+        <span class="stat-kv">今日全平台已发: <strong>15 / 32</strong></span>
+        <div class="btn-top">＋ 新建多平台内容</div>
+      </div>
+    </header>
+
+    <!-- Background Console -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="platform-tabs">
+          <div class="p-tab active">𝕏 X</div>
+          <div class="p-tab enabled">in 领英</div>
+          <div class="p-tab enabled">@ 串文</div>
+          <div class="p-tab">⚙ 全局</div>
+        </div>
+        <div class="settings-group">
+          <div class="section-heading"><span>X / TWITTER SETTINGS</span></div>
+          <div class="field">
+            <div class="field-label"><span>Post Interval (minutes)</span></div>
+            <div class="input-row-2"><div class="input-box">15</div><div class="input-box">30</div></div>
+          </div>
+          <div class="field"><div class="field-label"><span>Posts Per Day</span></div><div class="input-box">24</div></div>
+          <div class="field"><div class="field-label"><span>Minimum Score</span></div><div class="input-box">80</div></div>
+          <div class="btn-stack">
+            <div class="btn primary">Save X Settings</div>
+            <div class="btn">Run Scrape Now</div>
+          </div>
+        </div>
+      </aside>
+      <main class="pipelines">
+        <section class="pipeline-row">
+          <div class="pipeline-header"><div class="pipeline-title"><span class="p-glyph x">𝕏</span><span>X / TWITTER</span></div></div>
+          <div class="lanes-3">
+            <div class="lane"><div class="lane-header"><span class="lane-title">Tweets &amp; Feeds</span><span class="count-pill">27</span></div></div>
+            <div class="lane"><div class="lane-header"><span class="lane-title">Post Queue</span><span class="count-pill">6</span></div></div>
+            <div class="lane"><div class="lane-header"><span class="lane-title">Posted</span><span class="count-pill">10</span></div></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Right Multi-Platform Composer Drawer -->
+    <div class="backdrop" data-name="Drawer Overlay">
+      <section class="drawer" data-name="Multi-Platform Composer Drawer">
+        <div class="drawer-header">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <span style="font-weight: 700; font-size: var(--text-md);">OMNI-POST #104 · 一源多端改写与排期</span>
+            <span class="badge queued">已勾选 3 个目标平台</span>
+          </div>
+          <span class="mini-btn" style="padding: 4px 10px; font-size: var(--text-xs);">ESC 关闭 ✕</span>
+        </div>
+
+        <div class="drawer-body">
+          <!-- Shared Source Material -->
+          <div class="item-card" style="background: var(--bg-input);" data-name="Shared Source Material">
+            <div class="card-meta">
+              <span class="handle">统一内容源 · @karpathy (Score 94)</span>
+              <span class="mini-btn primary">↻ 重新按此素材派生全平台文案</span>
+            </div>
+            <p style="font-size: var(--text-xs); color: var(--fg-secondary);">
+              "The hottest new programming language is still English, but context engineering is quietly becoming the real compiler optimization pass for production LLM apps."
+            </p>
+          </div>
+
+          <!-- Target Platform Matrix (Check to publish, click to switch version) -->
+          <div style="display: flex; flex-direction: column; gap: 6px;" data-name="Target Platform Selector">
+            <div class="field-label">
+              <span>选择分发平台与专属版本（每个平台独立字数校验与错峰时间）</span>
+              <span class="field-hint">点击卡片切换预览</span>
+            </div>
+            <div class="target-channels">
+              <div class="target-card checked editing">
+                <div class="card-meta">
+                  <strong style="color: var(--fg-primary);">✓ 𝕏 Twitter</strong>
+                  <span class="badge queued">14:25</span>
+                </div>
+                <span style="font-size: 10px; color: var(--accent-blue-bright);">正在编辑 · 152/280字</span>
+              </div>
+
+              <div class="target-card checked">
+                <div class="card-meta">
+                  <strong style="color: var(--fg-primary);">✓ in LinkedIn</strong>
+                  <span class="badge queued">17:30</span>
+                </div>
+                <span style="font-size: 10px; color: var(--accent-green);">AI 已扩写 · 680/3000字</span>
+              </div>
+
+              <div class="target-card checked">
+                <div class="card-meta">
+                  <strong style="color: var(--fg-primary);">✓ @ Threads</strong>
+                  <span class="badge queued">14:40</span>
+                </div>
+                <span style="font-size: 10px; color: var(--accent-green);">AI 口语版 · 180/500字</span>
+              </div>
+
+              <div class="target-card">
+                <div class="card-meta">
+                  <span style="color: var(--fg-muted);">☐ B Blog</span>
+                  <span style="font-size: 10px; color: var(--fg-muted); flex-shrink: 0;">OFF</span>
+                </div>
+                <span style="font-size: 10px; color: var(--fg-muted);">点击启用派生</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Split Editor (Left) + Platform Native Preview (Right) -->
+          <div class="editor-split" data-name="Split Editor and Preview">
+            <div class="editor-box" data-name="Active Platform Text Editor">
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <div class="card-meta" style="padding-bottom: 8px; border-bottom: 1px solid var(--border-subtle);">
+                  <span style="font-weight: 600; color: var(--accent-blue-bright);">𝕏 Twitter 专属文案</span>
+                  <div class="mini-actions">
+                    <span class="mini-btn">⇄ 转英文</span>
+                    <span class="mini-btn">≡ 拆成串推</span>
+                    <span class="mini-btn">✦ 更犀利</span>
+                  </div>
+                </div>
+                <p style="font-size: var(--text-base); line-height: 1.6; white-space: pre-line;">Prompting 只是写语法，Context Engineering 才是真正的「编译器优化」。
+
+很多团队还在死磕花哨的提示词模板，实际上把 50KB 杂乱上下文裁剪成 4KB 高信噪比输入，准确率提升往往远超换更贵的模型。
+
+#AI #ContextEngineering #IndieDev</p>
+              </div>
+
+              <div style="display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border-subtle);">
+                <div class="card-meta">
+                  <span style="color: var(--accent-green);">152 / 280 字符</span>
+                  <span class="mini-btn">＋ 添加媒体附件 (全平台共享)</span>
+                </div>
+                <div class="input-box" style="height: 32px; font-size: var(--text-xs);">
+                  <span>𝕏 排期: 今天 14:25 (早于 LinkedIn 3小时首发)</span>
+                  <span style="color: var(--fg-muted);">▾</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="preview-box" data-name="Platform Preview Card">
+              <div class="card-meta">
+                <span style="color: var(--fg-secondary); font-weight: 600;">𝕏 渲染预览</span>
+                <span style="color: var(--fg-muted);">Dark Mode</span>
+              </div>
+              <div class="item-card" style="padding: 12px; gap: 8px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                  <div style="width: 30px; height: 30px; border-radius: 999px; background: var(--accent-blue-bg); border: 1px solid var(--accent-blue-border); display: flex; align-items: center; justify-content: center; font-weight: 700; color: var(--accent-blue-bright);">A</div>
+                  <div>
+                    <div style="font-size: var(--text-xs); font-weight: 700;">Angus</div>
+                    <div style="font-size: 10px; color: var(--fg-muted);">@angus_ai · 14:25</div>
+                  </div>
+                </div>
+                <p style="font-size: var(--text-xs); line-height: 1.5;">
+                  Prompting 只是写语法，Context Engineering 才是真正的「编译器优化」。<br><br>
+                  很多团队还在死磕花哨的提示词模板，实际上把 50KB 杂乱上下文裁剪成 4KB 高信噪比输入，准确率提升往往远超换更贵的模型。<br><br>
+                  <span style="color: var(--accent-blue);">#AI #ContextEngineering #IndieDev</span>
+                </p>
+              </div>
+
+              <div class="item-card" style="background: var(--bg-input); border-style: dashed;">
+                <div class="card-meta">
+                  <span style="color: var(--fg-secondary);">联动排期时间轴</span>
+                </div>
+                <div style="font-size: 11px; color: var(--fg-muted); display: flex; flex-direction: column; gap: 4px;">
+                  <span>14:25 → 𝕏 Twitter (首发短推)</span>
+                  <span>14:40 → @ Threads (同步口语帖)</span>
+                  <span>17:30 → in LinkedIn (深度扩写帖)</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-footer">
+          <div class="btn" style="padding: 0 14px; color: var(--accent-red);">全部丢弃</div>
+          <div style="display: flex; gap: 10px;">
+            <div class="btn" style="padding: 0 16px;">仅发 𝕏 Twitter</div>
+            <div class="btn primary" style="padding: 0 18px;">确认排期 · 分发至 3 个平台队列</div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</leaf-artboard>
+
+
+<!-- ===================================================================== -->
+<!-- ARTBOARD 3: 可插拔多平台适配器页（V1 跑通 X，后续热插拔新渠道）       -->
+<!-- ===================================================================== -->
+<leaf-artboard id="multi-platform-adapters" name="3 · 渠道授权与插件化适配器（V1 先上 X，后续零重构接入新平台）" group="方案 1 · 多平台流水线架构" width="1480" height="760">
+  <div class="shell" data-name="Channel Adapters Shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand"><span class="brand-mark">𝕏</span><span>XBOT // CHANNEL ADAPTERS</span></div>
+        <span style="font-size: var(--text-xs); color: var(--fg-muted);">统一 PublisherAdapter 接口：新增平台只需实现 authorize() / validatePost() / publish()</span>
+      </div>
+      <div class="topbar-right">
+        <div class="btn-top-ghost" style="color: var(--fg-secondary);">← 返回流水线总控台</div>
+      </div>
+    </header>
+
+    <div class="adapters-page" data-name="Adapters Grid Container">
+      <div style="display: flex; align-items: center; justify-content: space-between;">
+        <div>
+          <h2 style="font-size: var(--text-lg); font-weight: 700;">多平台发布渠道管理 (Channel Registry)</h2>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary); margin-top: 4px;">每个渠道独立维护 OAuth 令牌刷新、字数/媒体校验规则、每日限流配额与防重复状态机</p>
+        </div>
+        <div class="btn primary" style="padding: 0 16px;">＋ 添加自定义 Webhook 渠道</div>
+      </div>
+
+      <div class="adapters-grid">
+        <!-- Adapter 1: X (V1 Core) -->
+        <div class="adapter-card active" data-name="X Twitter Adapter Card">
+          <div class="card-meta">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="p-glyph x">𝕏</span>
+              <strong style="font-size: var(--text-md);">X / Twitter (V1 首发实现)</strong>
+            </div>
+            <span class="badge posted">CONNECTED</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary);">官方 X API v2 OAuth 2.0 PKCE + offline.access 自动续期。支持单推、多图/视频与 Thread 串推。</p>
+          <div class="item-card" style="background: var(--bg-input); font-size: var(--text-xs); color: var(--fg-muted);">
+            <div>绑定账号: <strong style="color: var(--fg-primary);">@angus_ai</strong></div>
+            <div>校验规则: 280 chars (URL 固定计 23) · 最多 4 图</div>
+            <div>Token 状态: 正常 (38m 后后台自动 Refresh)</div>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <div class="btn" style="flex: 1; height: 32px; font-size: var(--text-xs);">测试发推</div>
+            <div class="btn" style="flex: 1; height: 32px; font-size: var(--text-xs);">重新授权</div>
+          </div>
+        </div>
+
+        <!-- Adapter 2: LinkedIn -->
+        <div class="adapter-card" data-name="LinkedIn Adapter Card">
+          <div class="card-meta">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="p-glyph in">in</span>
+              <strong style="font-size: var(--text-md);">LinkedIn (预留适配器)</strong>
+            </div>
+            <span class="badge queued">PLUGIN READY</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary);">支持个人 Profile 与公司主页长帖发布。可配置将 X 高互动/高分推文自动扩写为职场深度帖。</p>
+          <div class="item-card" style="background: var(--bg-input); font-size: var(--text-xs); color: var(--fg-muted);">
+            <div>认证方式: LinkedIn OAuth 2.0 (w_member_social)</div>
+            <div>校验规则: 3,000 chars · 支持文章外链卡片</div>
+            <div>默认排期: 工作日 09:00 / 17:30</div>
+          </div>
+          <div class="btn primary" style="height: 32px; font-size: var(--text-xs);">连接 LinkedIn 账号</div>
+        </div>
+
+        <!-- Adapter 3: Threads / Bluesky -->
+        <div class="adapter-card" data-name="Threads Bluesky Adapter Card">
+          <div class="card-meta">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="p-glyph th">@</span>
+              <strong style="font-size: var(--text-md);">Threads / Bluesky (预留适配器)</strong>
+            </div>
+            <span class="badge queued">PLUGIN READY</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary);">短内容社交平台零成本同步分发。支持与 X 队列错峰 15 分钟自动镜像或微调语气发布。</p>
+          <div class="item-card" style="background: var(--bg-input); font-size: var(--text-xs); color: var(--fg-muted);">
+            <div>认证方式: Meta Threads API / AT Protocol</div>
+            <div>校验规则: 500 chars (Threads) / 300 chars (Bsky)</div>
+            <div>同步模式: 镜像 X 推文并去除 #Hashtag 堆砌</div>
+          </div>
+          <div class="btn primary" style="height: 32px; font-size: var(--text-xs);">连接 Threads / Bluesky</div>
+        </div>
+
+        <!-- Adapter 4: Telegram / Discord Channel -->
+        <div class="adapter-card" data-name="Telegram Channel Adapter Card">
+          <div class="card-meta">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="p-glyph in">✈</span>
+              <strong style="font-size: var(--text-md);">Telegram 频道 (预留适配器)</strong>
+            </div>
+            <span class="badge generated">EXTENSIBLE</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary);">通过 Bot Token 同步推送至 TG 资讯频道或社群，适合科技/Crypto/AI 快讯类账号双端沉淀粉丝。</p>
+          <div class="btn" style="height: 32px; font-size: var(--text-xs);">配置 Bot Token</div>
+        </div>
+
+        <!-- Adapter 5: Domestic / Custom via Webhook / MCP -->
+        <div class="adapter-card" data-name="Webhook Universal Adapter Card">
+          <div class="card-meta">
+            <div style="display: flex; align-items: center; gap: 8px;">
+              <span class="p-glyph blog">⌘</span>
+              <strong style="font-size: var(--text-md);">通用 Webhook / 博客 / 国内平台</strong>
+            </div>
+            <span class="badge generated">UNIVERSAL</span>
+          </div>
+          <p style="font-size: var(--text-xs); color: var(--fg-secondary);">标准签名 HTTP POST 接口：可对接自有博客、n8n、小红书/公众号自动化脚本或任意第三方发帖服务。</p>
+          <div class="btn" style="height: 32px; font-size: var(--text-xs);">配置 Webhook Endpoint</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</leaf-artboard>
+
+</body>
+</html>
