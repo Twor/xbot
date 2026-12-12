@@ -1,6 +1,13 @@
 import { bindings, defineConfig, triggers } from "cf/config";
 
+try {
+  process.loadEnvFile?.(".env");
+} catch {}
+
 export default defineConfig({
+  ...(process.env.CLOUDFLARE_ACCOUNT_ID
+    ? { accountId: process.env.CLOUDFLARE_ACCOUNT_ID }
+    : {}),
   worker: {
     name: "xbot",
     compatibilityDate: "2026-04-01",
@@ -11,8 +18,9 @@ export default defineConfig({
     },
     env: {
       DB: bindings.d1({
-        name: "xbot-db",
-        id: "d1000000-0000-4000-8000-000000000001",
+        name: "xbot_db",
+        id: "5a06baac-39bf-4313-80bf-ac2904a1f153",
+        dev: { remote: true },
       }),
       MEDIA_BUCKET: bindings.r2({ name: "xbot-media" }),
       BETTER_AUTH_URL: bindings.text("http://localhost:5173"),
