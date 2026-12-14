@@ -10,10 +10,12 @@
     "check": "vp check",
     "typecheck": "cf workers types && tsc --noEmit",
     "test": "vp test --run",
-    "deploy": "vp build && cf workers deploy",
+    "deploy": "vp build && node --env-file-if-exists=.env ./node_modules/.bin/cf workers deploy",
     "cf:types": "cf workers types",
+    "cf:whoami": "node --env-file-if-exists=.env ./node_modules/.bin/cf auth whoami",
     "db:generate": "drizzle-kit generate",
-    "db:migrate:local": "cf d1 migrations apply d1000000-0000-4000-8000-000000000001 --local --dir ./drizzle"
+    "db:migrate:local": "cf d1 migrations apply 5a06baac-39bf-4313-80bf-ac2904a1f153 --local --dir ./drizzle",
+    "db:migrate:remote": "node --env-file-if-exists=.env ./node_modules/.bin/cf d1 migrations apply 5a06baac-39bf-4313-80bf-ac2904a1f153 --dir ./drizzle"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.104",
