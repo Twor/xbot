@@ -14,8 +14,8 @@
     "cf:types": "cf workers types",
     "cf:whoami": "node --env-file-if-exists=.env ./node_modules/.bin/cf auth whoami",
     "db:generate": "drizzle-kit generate",
-    "db:migrate:local": "cf d1 migrations apply 5a06baac-39bf-4313-80bf-ac2904a1f153 --local --dir ./drizzle",
-    "db:migrate:remote": "node --env-file-if-exists=.env ./node_modules/.bin/cf d1 migrations apply 5a06baac-39bf-4313-80bf-ac2904a1f153 --dir ./drizzle"
+    "db:migrate:local": "node scripts/d1-migrate.mjs --local",
+    "db:migrate:remote": "node scripts/d1-migrate.mjs"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.104",

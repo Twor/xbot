@@ -132,7 +132,7 @@ flowchart TD
 npm install
 
 # 2. 准备环境变量
-cp .env.example .env            # 填 CLOUDFLARE_API_TOKEN 与 CLOUDFLARE_ACCOUNT_ID
+cp .env.example .env            # 填 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_D1_DATABASE_ID
 cp .dev.vars.example .dev.vars  # 填 ADMIN_EMAIL / ADMIN_PASSWORD / BETTER_AUTH_SECRET / TOKEN_ENCRYPTION_KEY
 
 # 3. 把迁移应用到远端 D1
@@ -156,6 +156,7 @@ npm run dev        # http://localhost:5173
 | --- | --- |
 | `CLOUDFLARE_API_TOKEN` | `cf` CLI 与本地 D1 REST 驱动访问 Cloudflare API |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare 账号 ID |
+| `CLOUDFLARE_D1_DATABASE_ID` | D1 数据库 UUID（`cf d1 list` 可查），数据库名固定为 `xbot_db` |
 
 **`.dev.vars`（Worker 运行时密钥）**
 

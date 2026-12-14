@@ -4,11 +4,17 @@ try {
   process.loadEnvFile?.(".env");
 } catch {}
 
-const D1_DATABASE_ID = "5a06baac-39bf-4313-80bf-ac2904a1f153";
+const D1_DATABASE_ID = process.env.CLOUDFLARE_D1_DATABASE_ID ?? "";
 const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID ?? "";
 
 export default defineConfig(({ mode }) => {
   const isLocalDev = mode === "development";
+
+  if (!D1_DATABASE_ID && (isLocalDev || mode === "production")) {
+    throw new Error(
+      "CLOUDFLARE_D1_DATABASE_ID is missing. Copy .env.example to .env and set it to your D1 database UUID (cf d1 list).",
+    );
+  }
 
   return {
     ...(CF_ACCOUNT_ID ? { accountId: CF_ACCOUNT_ID } : {}),
