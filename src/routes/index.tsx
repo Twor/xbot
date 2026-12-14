@@ -1,4 +1,4 @@
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, redirect } from "@tanstack/react-router";
 import * as React from "react";
 import { authClient } from "@/lib/auth-client";
 import { translations, type UiLang } from "@/lib/i18n";
@@ -26,7 +26,15 @@ import {
 
 export const Route = createFileRoute("/")({
   loader: async () => {
-    return getConsoleSnapshotFn();
+    try {
+      return await getConsoleSnapshotFn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNAUTHORIZED/i.test(msg)) {
+        throw redirect({ to: "/login" });
+      }
+      throw err;
+    }
   },
   component: OmniChannelConsolePage,
 });
