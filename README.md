@@ -4,6 +4,10 @@
 
 一条素材进来，AI 负责判断值不值得发、按各平台的字数与调性改写，CAS 原子锁保证并发下不重复发推，后台看板实时展示整条流水线。
 
+[![XBOT 30 秒介绍片](docs/media/xbot-intro.mp4)](docs/media/xbot-intro.mp4)
+
+> ▶ [观看 30 秒介绍片](docs/media/xbot-intro.mp4) · 1920×1080 · H.264 · 无音轨
+
 ---
 
 ## 目录
