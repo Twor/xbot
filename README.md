@@ -31,7 +31,7 @@ cp .env.example .env             # Fill CLOUDFLARE_API_TOKEN (for remote D1 & de
 cp .dev.vars.example .dev.vars   # Fill ADMIN_EMAIL, ADMIN_PASSWORD, BETTER_AUTH_SECRET, TOKEN_ENCRYPTION_KEY
 npm install
 npm run db:migrate:remote        # Applies Drizzle migrations to Cloudflare D1 (xbot_db)
-npm run dev                      # http://localhost:5173 (dev: { remote: true } connected to Cloudflare D1)
+npm run dev                      # http://localhost:5173 (local dev talks to Cloudflare D1 over its REST API)
 ```
 
 ## Verification & Deploy
