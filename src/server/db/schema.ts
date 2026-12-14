@@ -1,4 +1,4 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 // ============================================================================
 // 1. Better Auth Core Tables (SQLite / Cloudflare D1)
@@ -75,38 +75,60 @@ import {
 
 export { PLATFORMS, type PlatformId, type PostStatus, type TaskStatus };
 
-export const aiSettings = sqliteTable("ai_settings", {
-  id: text("id").primaryKey().default("default"),
-  providerName: text("provider_name").notNull().default("Custom OpenAI-Compatible"),
-  baseUrl: text("base_url").notNull().default("https://api.openai.com/v1"),
-  apiKeyEncrypted: text("api_key_encrypted"),
-  model: text("model").notNull().default("gpt-4.1-mini"),
-  systemPrompt: text("system_prompt")
-    .notNull()
-    .default(
-      "You are an expert technical social media editor. Score source material (0-100) for signal density and craft platform-native variants without clickbait.",
-    ),
-  minAutoApproveScore: integer("min_auto_approve_score").notNull().default(82),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+export const aiSettings = sqliteTable(
+  "ai_settings",
+  {
+    id: text("id").primaryKey().default("default"),
+    userId: text("user_id").notNull().default("legacy"),
+    providerName: text("provider_name").notNull().default("Custom OpenAI-Compatible"),
+    baseUrl: text("base_url").notNull().default("https://api.openai.com/v1"),
+    apiKeyEncrypted: text("api_key_encrypted"),
+    model: text("model").notNull().default("gpt-4.1-mini"),
+    systemPrompt: text("system_prompt")
+      .notNull()
+      .default(
+        "You are an expert technical social media editor. Score source material (0-100) for signal density and craft platform-native variants without clickbait.",
+      ),
+    minAutoApproveScore: integer("min_auto_approve_score").notNull().default(82),
+    uiLang: text("ui_lang").notNull().default("zh"),
+    isPaused: integer("is_paused", { mode: "boolean" }).notNull().default(false),
+    postIntervalMin: integer("post_interval_min").notNull().default(15),
+    postIntervalMax: integer("post_interval_max").notNull().default(30),
+    cronSchedule: text("cron_schedule").notNull().default("0 */2 * * *"),
+    crosspostRule: text("crosspost_rule")
+      .notNull()
+      .default("高于80分自动派生多平台"),
+    customRssUrls: text("custom_rss_urls").notNull().default(""),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [uniqueIndex("ai_settings_user_id_unique").on(table.userId)],
+);
 
-export const platformAdapters = sqliteTable("platform_adapters", {
-  id: text("id").primaryKey(),
-  platform: text("platform").$type<PlatformId>().notNull().unique(),
-  handle: text("handle").notNull(),
-  displayName: text("display_name").notNull(),
-  enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
-  credentialsEncrypted: text("credentials_encrypted"),
-  dailyQuotaLimit: integer("daily_quota_limit").notNull().default(50),
-  dailyQuotaUsed: integer("daily_quota_used").notNull().default(0),
-  lastError: text("last_error"),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+export const platformAdapters = sqliteTable(
+  "platform_adapters",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull().default("legacy"),
+    platform: text("platform").$type<PlatformId>().notNull(),
+    handle: text("handle").notNull(),
+    displayName: text("display_name").notNull(),
+    enabled: integer("enabled", { mode: "boolean" }).notNull().default(false),
+    credentialsEncrypted: text("credentials_encrypted"),
+    dailyQuotaLimit: integer("daily_quota_limit").notNull().default(50),
+    dailyQuotaUsed: integer("daily_quota_used").notNull().default(0),
+    lastError: text("last_error"),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [
+    uniqueIndex("platform_adapters_user_platform_unique").on(table.userId, table.platform),
+  ],
+);
 
 export const posts = sqliteTable(
   "posts",
   {
     id: text("id").primaryKey(),
+    userId: text("user_id").notNull().default("legacy"),
     sourceTitle: text("source_title").notNull(),
     sourceUrl: text("source_url"),
     rawContent: text("raw_content").notNull(),
@@ -121,6 +143,7 @@ export const posts = sqliteTable(
   },
   (table) => [
     index("posts_status_scheduled_idx").on(table.status, table.scheduledAt),
+    index("posts_user_status_scheduled_idx").on(table.userId, table.status, table.scheduledAt),
   ],
 );
 

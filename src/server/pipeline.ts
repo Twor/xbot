@@ -5,15 +5,38 @@ import {
   generateOmniChannelDraft,
   PLATFORM_LIMITS,
 } from "./ai";
-import { decryptSecret } from "./crypto";
+import { isPrimaryOwnerEmail, parseAllowlistEmails } from "./allowlist";
+import { ensureAdminProvisioned } from "./auth";
+import { decryptSecret, encryptSecret } from "./crypto";
 import { type AppDb, getDb, schema } from "./db";
 import type { PlatformId, PostStatus } from "./db/schema";
 import { scrapeFreshSignals } from "./scraper";
+import {
+  parseStoredOAuth2Credentials,
+  publishLinkedInPost,
+  publishThreadsPost,
+  refreshOAuth2IfNeeded,
+  uploadXMediaV2,
+} from "./social-oauth2";
 import {
   buildOAuth1AuthorizationHeader,
   parseStoredXCredentials,
   uploadXMediaOAuth1,
 } from "./x-oauth1";
+
+import {
+  DEFAULT_CROSSPOST_RULE,
+  formatCrosspostRule,
+  parseCrosspostRule,
+  resolveCrosspostPlatforms,
+} from "../lib/crosspost-rule";
+
+export {
+  DEFAULT_CROSSPOST_RULE,
+  formatCrosspostRule,
+  parseCrosspostRule,
+  resolveCrosspostPlatforms,
+};
 
 const STALE_LOCK_MS = 5 * 60 * 1000;
 
@@ -59,40 +82,94 @@ export const DEFAULT_ADAPTERS: ReadonlyArray<{
   },
 ];
 
-export async function ensureSeedConfiguration(db: AppDb, envRef: Env): Promise<void> {
+export async function ensureUserConfiguration(
+  db: AppDb,
+  envRef: Env,
+  userId: string,
+  userEmail?: string,
+): Promise<void> {
   const now = new Date();
+  const isOwner = userEmail ? isPrimaryOwnerEmail(userEmail, envRef.ADMIN_EMAIL) : false;
+
+  // Zero-loss migration: bind pre-isolation 'legacy' D1 rows (AI key, X Consumer Key, posts) to primary owner
+  if (isOwner) {
+    const existingOwnerAi = await db.query.aiSettings.findFirst({
+      where: eq(schema.aiSettings.userId, userId),
+    });
+    if (!existingOwnerAi) {
+      await db
+        .update(schema.aiSettings)
+        .set({ userId, updatedAt: now })
+        .where(eq(schema.aiSettings.userId, "legacy"));
+    }
+
+    const existingOwnerAdapters = await db
+      .select({ id: schema.platformAdapters.id })
+      .from(schema.platformAdapters)
+      .where(eq(schema.platformAdapters.userId, userId));
+    if (existingOwnerAdapters.length === 0) {
+      await db
+        .update(schema.platformAdapters)
+        .set({ userId, updatedAt: now })
+        .where(eq(schema.platformAdapters.userId, "legacy"));
+    }
+
+    await db
+      .update(schema.posts)
+      .set({ userId })
+      .where(eq(schema.posts.userId, "legacy"));
+  }
+
   const existingAi = await db.query.aiSettings.findFirst({
-    where: eq(schema.aiSettings.id, "default"),
+    where: eq(schema.aiSettings.userId, userId),
   });
 
   if (!existingAi) {
     await db
       .insert(schema.aiSettings)
       .values({
-        id: "default",
+        id: `ai:${userId}`,
+        userId,
         providerName: "Custom OpenAI-Compatible",
-        baseUrl: envRef.AI_BASE_URL || "https://api.openai.com/v1",
-        model: envRef.AI_MODEL || "gpt-4.1-mini",
+        baseUrl: isOwner ? envRef.AI_BASE_URL || "https://api.openai.com/v1" : "https://api.openai.com/v1",
+        model: isOwner ? envRef.AI_MODEL || "gpt-4.1-mini" : "gpt-4.1-mini",
         systemPrompt: DEFAULT_CHINESE_SYSTEM_PROMPT,
         minAutoApproveScore: 80,
+        uiLang: "zh",
+        isPaused: false,
+        postIntervalMin: 15,
+        postIntervalMax: 30,
+        cronSchedule: "0 */2 * * *",
+        crosspostRule: DEFAULT_CROSSPOST_RULE,
+        customRssUrls: "",
         updatedAt: now,
       })
       .onConflictDoNothing();
   } else if (existingAi.systemPrompt.startsWith("You are an expert technical social media editor")) {
-    // Upgrade untouched English seed prompt to Chinese AI / Finance / Indie persona
     await db
       .update(schema.aiSettings)
       .set({ systemPrompt: DEFAULT_CHINESE_SYSTEM_PROMPT, updatedAt: now })
-      .where(eq(schema.aiSettings.id, "default"));
+      .where(eq(schema.aiSettings.id, existingAi.id));
   }
 
-  const existingAdapters = await db.select().from(schema.platformAdapters);
-  if (existingAdapters.length === 0) {
-    for (const item of DEFAULT_ADAPTERS) {
+  const existingAdapters = await db
+    .select({ platform: schema.platformAdapters.platform })
+    .from(schema.platformAdapters)
+    .where(eq(schema.platformAdapters.userId, userId));
+  const presentPlatforms = new Set(existingAdapters.map((a) => a.platform));
+
+  for (const item of DEFAULT_ADAPTERS) {
+    if (!presentPlatforms.has(item.platform)) {
       await db
         .insert(schema.platformAdapters)
         .values({
-          ...item,
+          id: `adapter:${userId}:${item.platform}`,
+          userId,
+          platform: item.platform,
+          handle: item.handle,
+          displayName: item.displayName,
+          enabled: item.enabled,
+          dailyQuotaLimit: item.dailyQuotaLimit,
           dailyQuotaUsed: 0,
           updatedAt: now,
         })
@@ -183,7 +260,7 @@ export const defaultAdapterTransport: AdapterTransport = async ({
       x: `https://x.com/${cleanHandle}/status/${simId}`,
       linkedin: `https://www.linkedin.com/feed/update/urn:li:share:${simId}`,
       bluesky: `https://bsky.app/profile/${cleanHandle}/post/${simId}`,
-      threads: `https://www.threads.net/@${cleanHandle}/post/${simId}`,
+      threads: `https://www.threads.com/@${cleanHandle}/post/${simId}`,
     };
     return {
       outcome: "published",
@@ -192,13 +269,29 @@ export const defaultAdapterTransport: AdapterTransport = async ({
     };
   }
 
-  // Live X API v2 dispatch supporting OAuth 1.0a static 4-tuple (+ v1.1 media upload) or Bearer fallback
+  // Live X API v2 dispatch supporting OAuth 2.0 PKCE (+ v2 /2/media/upload) and legacy OAuth 1.0a 4-tuple fallback
   if (platform === "x") {
-    const parsedCreds = parseStoredXCredentials(token);
-    if (!parsedCreds) {
+    const parsedOAuth2 = parseStoredOAuth2Credentials("x", token);
+    const parsedLegacy = parsedOAuth2 ? null : parseStoredXCredentials(token);
+
+    if (parsedOAuth2?.kind === "oauth2_client_only") {
       return {
         outcome: "failed",
-        error: "X 凭据格式无效，请在渠道管理中重新填入 OAuth 1.0a 四件套",
+        error:
+          "已保存 X OAuth 2.0 Client ID，但尚未完成官方网页授权（请点击「连接 X 账号 → 跳转 X 官方网页一键授权」）",
+      };
+    }
+    if (parsedLegacy?.kind === "oauth1a_consumer_only") {
+      return {
+        outcome: "failed",
+        error:
+          "X 已于 2026-12-01 起停用新应用 OAuth 1.0a，请在渠道管理中填入 OAuth 2.0 Client ID 并点击「跳转 X 官方网页一键授权」",
+      };
+    }
+    if (!parsedOAuth2 && !parsedLegacy) {
+      return {
+        outcome: "failed",
+        error: "X 凭据格式无效，请在渠道管理中重新连接 X 账号",
       };
     }
 
@@ -207,21 +300,30 @@ export const defaultAdapterTransport: AdapterTransport = async ({
     const timer = setTimeout(() => controller.abort(), 14_000);
     try {
       const mediaIds: string[] = [];
-      if (parsedCreds.kind === "oauth1a" && mediaPayloads && mediaPayloads.length > 0) {
-        for (const bytes of mediaPayloads.slice(0, 4)) {
-          const mediaId = await uploadXMediaOAuth1(parsedCreds, bytes);
-          mediaIds.push(mediaId);
+      if (mediaPayloads && mediaPayloads.length > 0) {
+        if (parsedOAuth2 && (parsedOAuth2.kind === "oauth2" || parsedOAuth2.kind === "bearer")) {
+          for (const bytes of mediaPayloads.slice(0, 4)) {
+            const mediaId = await uploadXMediaV2(parsedOAuth2.accessToken, bytes);
+            mediaIds.push(mediaId);
+          }
+        } else if (parsedLegacy?.kind === "oauth1a") {
+          for (const bytes of mediaPayloads.slice(0, 4)) {
+            const mediaId = await uploadXMediaOAuth1(parsedLegacy, bytes);
+            mediaIds.push(mediaId);
+          }
         }
       }
 
       const authorizationHeader =
-        parsedCreds.kind === "oauth1a"
-          ? await buildOAuth1AuthorizationHeader({
-              method: "POST",
-              url: tweetEndpoint,
-              credentials: parsedCreds,
-            })
-          : `Bearer ${parsedCreds.bearerToken}`;
+        parsedOAuth2 && (parsedOAuth2.kind === "oauth2" || parsedOAuth2.kind === "bearer")
+          ? `Bearer ${parsedOAuth2.accessToken}`
+          : parsedLegacy?.kind === "oauth1a"
+            ? await buildOAuth1AuthorizationHeader({
+                method: "POST",
+                url: tweetEndpoint,
+                credentials: parsedLegacy,
+              })
+            : `Bearer ${parsedLegacy?.kind === "bearer" ? parsedLegacy.bearerToken : ""}`;
 
       const bodyPayload: { text: string; media?: { media_ids: string[] } } = {
         text: content,
@@ -279,6 +381,28 @@ export const defaultAdapterTransport: AdapterTransport = async ({
     }
   }
 
+  // Live LinkedIn UGC Posts API & Meta Threads Graph API v1.0 dispatch
+  if (platform === "linkedin" || platform === "threads") {
+    const parsedOAuth2 = parseStoredOAuth2Credentials(platform, token);
+    if (!parsedOAuth2) {
+      return {
+        outcome: "failed",
+        error: `${platform === "linkedin" ? "LinkedIn" : "Threads"} 凭据格式无效，请重新连接账号`,
+      };
+    }
+    if (parsedOAuth2.kind === "oauth2_client_only") {
+      return {
+        outcome: "failed",
+        error: `已保存 Client ID，但尚未完成 ${platform === "linkedin" ? "LinkedIn" : "Threads"} 官方网页授权`,
+      };
+    }
+
+    if (platform === "linkedin") {
+      return publishLinkedInPost(parsedOAuth2, content);
+    }
+    return publishThreadsPost(parsedOAuth2, content, handle);
+  }
+
   // Webhook endpoint support when `bluesky` / universal webhook token starts with https://
   if (token.startsWith("https://") || token.startsWith("http://")) {
     try {
@@ -323,14 +447,16 @@ export async function dispatchPlatformTask(
     return { skipped: true as const, reason: "locked_or_already_processed" };
   }
 
-  const [adapter, parentPost] = await Promise.all([
-    db.query.platformAdapters.findFirst({
-      where: eq(schema.platformAdapters.platform, claimed.platform),
-    }),
-    db.query.posts.findFirst({
-      where: eq(schema.posts.id, claimed.postId),
-    }),
-  ]);
+  const parentPost = await db.query.posts.findFirst({
+    where: eq(schema.posts.id, claimed.postId),
+  });
+  const ownerUserId = parentPost?.userId ?? "legacy";
+  const adapter = await db.query.platformAdapters.findFirst({
+    where: and(
+      eq(schema.platformAdapters.userId, ownerUserId),
+      eq(schema.platformAdapters.platform, claimed.platform),
+    ),
+  });
 
   let decryptedToken: string | null = null;
   if (adapter?.credentialsEncrypted && envRef.TOKEN_ENCRYPTION_KEY) {
@@ -339,6 +465,25 @@ export async function dispatchPlatformTask(
         adapter.credentialsEncrypted,
         envRef.TOKEN_ENCRYPTION_KEY,
       );
+      if (
+        decryptedToken &&
+        (claimed.platform === "x" ||
+          claimed.platform === "linkedin" ||
+          claimed.platform === "threads")
+      ) {
+        const parsedOAuth2 = parseStoredOAuth2Credentials(claimed.platform, decryptedToken);
+        if (parsedOAuth2?.kind === "oauth2") {
+          const { creds: refreshedCreds, refreshed } = await refreshOAuth2IfNeeded(parsedOAuth2);
+          if (refreshed) {
+            decryptedToken = JSON.stringify(refreshedCreds);
+            const reEncrypted = await encryptSecret(decryptedToken, envRef.TOKEN_ENCRYPTION_KEY);
+            await db
+              .update(schema.platformAdapters)
+              .set({ credentialsEncrypted: reEncrypted, updatedAt: new Date() })
+              .where(eq(schema.platformAdapters.id, adapter.id));
+          }
+        }
+      }
     } catch {
       decryptedToken = null;
     }
@@ -439,42 +584,74 @@ export async function syncParentPostStatus(db: AppDb, postId: string): Promise<P
 export async function ingestLiveScrapedSignals(
   db: AppDb,
   envRef: Env,
-  options: { maxPick?: number; customRssUrls?: string[] } = {},
+  options: {
+    userId: string;
+    userEmail?: string;
+    maxPick?: number;
+    customRssUrls?: string[];
+  },
 ) {
   const [existingRows, aiRow] = await Promise.all([
     db
       .select({ sourceUrl: schema.posts.sourceUrl })
       .from(schema.posts)
-      .where(isNotNull(schema.posts.sourceUrl)),
-    db.query.aiSettings.findFirst({ where: eq(schema.aiSettings.id, "default") }),
+      .where(
+        and(
+          eq(schema.posts.userId, options.userId),
+          isNotNull(schema.posts.sourceUrl),
+        ),
+      ),
+    db.query.aiSettings.findFirst({
+      where: eq(schema.aiSettings.userId, options.userId),
+    }),
   ]);
 
   const existingUrls = new Set<string>(
     existingRows.map((r) => r.sourceUrl).filter((u): u is string => Boolean(u)),
   );
 
+  const savedRssList = (aiRow?.customRssUrls ?? "")
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const mergedRssUrls = Array.from(
+    new Set([...(options.customRssUrls ?? []), ...savedRssList]),
+  );
+
   const freshSignals = await scrapeFreshSignals({
     existingUrls,
-    customRssUrls: options.customRssUrls,
+    customRssUrls: mergedRssUrls.length > 0 ? mergedRssUrls : undefined,
     maxPick: options.maxPick ?? 2,
   });
 
-  let apiKey = envRef.AI_API_KEY?.trim() ?? "";
+  const isOwner = options.userEmail
+    ? isPrimaryOwnerEmail(options.userEmail, envRef.ADMIN_EMAIL)
+    : false;
+  let apiKey = isOwner ? envRef.AI_API_KEY?.trim() ?? "" : "";
   if (aiRow?.apiKeyEncrypted && envRef.TOKEN_ENCRYPTION_KEY) {
     try {
       apiKey = await decryptSecret(aiRow.apiKeyEncrypted, envRef.TOKEN_ENCRYPTION_KEY);
     } catch {
-      // fallback to envRef.AI_API_KEY
+      // fallback only for primary owner env key
     }
   }
 
   const aiConfig = {
-    baseUrl: aiRow?.baseUrl || envRef.AI_BASE_URL || "https://api.openai.com/v1",
+    baseUrl:
+      aiRow?.baseUrl ||
+      (isOwner ? envRef.AI_BASE_URL : undefined) ||
+      "https://api.openai.com/v1",
     apiKey,
-    model: aiRow?.model || envRef.AI_MODEL || "gpt-4.1-mini",
+    model:
+      aiRow?.model ||
+      (isOwner ? envRef.AI_MODEL : undefined) ||
+      "gpt-4.1-mini",
     systemPrompt: aiRow?.systemPrompt || DEFAULT_CHINESE_SYSTEM_PROMPT,
   };
   const minScore = aiRow?.minAutoApproveScore ?? 80;
+  const intervalMin = Math.max(1, aiRow?.postIntervalMin ?? 15);
+  const intervalMax = Math.max(intervalMin, aiRow?.postIntervalMax ?? 30);
+  const crosspostRule = aiRow?.crosspostRule ?? DEFAULT_CROSSPOST_RULE;
 
   const draftedItems = await Promise.all(
     freshSignals.map(async (sig) => {
@@ -493,6 +670,7 @@ export async function ingestLiveScrapedSignals(
         console.error(
           JSON.stringify({
             event: "xbot.ai.draft_fallback",
+            userId: options.userId,
             sourceTitle: sig.sourceTitle,
             error: reason,
           }),
@@ -528,10 +706,13 @@ export async function ingestLiveScrapedSignals(
     const now = new Date();
     const autoApproved = generated.score >= minScore;
     const postId = crypto.randomUUID();
-    const staggerMinutes = 15 + idx * 20;
+    const jitter =
+      intervalMin + Math.floor(Math.random() * (intervalMax - intervalMin + 1));
+    const staggerMinutes = jitter * (idx + 1);
 
     await db.insert(schema.posts).values({
       id: postId,
+      userId: options.userId,
       sourceTitle: sig.sourceTitle,
       sourceUrl: sig.sourceUrl,
       rawContent: sig.rawContent,
@@ -544,8 +725,7 @@ export async function ingestLiveScrapedSignals(
       updatedAt: now,
     });
 
-    const targetPlatforms: PlatformId[] =
-      generated.score >= 88 ? ["x", "linkedin", "threads"] : ["x", "threads"];
+    const targetPlatforms = resolveCrosspostPlatforms(crosspostRule, generated.score);
 
     await db.insert(schema.platformTasks).values(
       targetPlatforms.map((platform) => ({
@@ -575,51 +755,84 @@ export async function ingestLiveScrapedSignals(
 
 export async function runScheduledPipeline(envRef: Env, cronExpr: string) {
   const db = getDb(envRef.DB);
-  await ensureSeedConfiguration(db, envRef);
-
-  // Auto-replenish queue from free AI / Finance / Indie sources when active X queue drops below 4
-  const activeXQueue = await db
-    .select({ id: schema.platformTasks.id })
-    .from(schema.platformTasks)
-    .where(
-      and(
-        eq(schema.platformTasks.platform, "x"),
-        inArray(schema.platformTasks.status, ["pending", "queued"]),
-      ),
-    );
-
-  let scrapedCount = 0;
-  if (activeXQueue.length < 4) {
-    const ingested = await ingestLiveScrapedSignals(db, envRef, { maxPick: 2 });
-    scrapedCount = ingested.length;
+  const primaryEmails = parseAllowlistEmails(envRef.ADMIN_EMAIL);
+  if (primaryEmails[0] && envRef.ADMIN_PASSWORD) {
+    await ensureAdminProvisioned(db, primaryEmails[0], envRef.ADMIN_PASSWORD);
   }
 
+  const users = await db.select().from(schema.user);
+  let totalScraped = 0;
+  let totalDuePosts = 0;
+  let totalDispatched = 0;
   const now = new Date();
-  const duePosts = await db
-    .select()
-    .from(schema.posts)
-    .where(
-      and(
-        inArray(schema.posts.status, ["approved", "scheduled"]),
-        lte(schema.posts.scheduledAt, now),
-      ),
-    );
 
-  let dispatched = 0;
-  for (const post of duePosts) {
-    const tasks = await db
+  for (const u of users) {
+    await ensureUserConfiguration(db, envRef, u.id, u.email);
+    const aiRow = await db.query.aiSettings.findFirst({
+      where: eq(schema.aiSettings.userId, u.id),
+    });
+
+    // Respect per-account global pause switch persisted in D1
+    if (aiRow?.isPaused) {
+      continue;
+    }
+
+    const userPostRows = await db
+      .select({ id: schema.posts.id })
+      .from(schema.posts)
+      .where(eq(schema.posts.userId, u.id));
+    const userPostIds = userPostRows.map((p) => p.id);
+
+    const activeXQueue =
+      userPostIds.length > 0
+        ? await db
+            .select({ id: schema.platformTasks.id })
+            .from(schema.platformTasks)
+            .where(
+              and(
+                inArray(schema.platformTasks.postId, userPostIds),
+                eq(schema.platformTasks.platform, "x"),
+                inArray(schema.platformTasks.status, ["pending", "queued"]),
+              ),
+            )
+        : [];
+
+    if (activeXQueue.length < 4) {
+      const ingested = await ingestLiveScrapedSignals(db, envRef, {
+        userId: u.id,
+        userEmail: u.email,
+        maxPick: 2,
+      });
+      totalScraped += ingested.length;
+    }
+
+    const duePosts = await db
       .select()
-      .from(schema.platformTasks)
+      .from(schema.posts)
       .where(
         and(
-          eq(schema.platformTasks.postId, post.id),
-          inArray(schema.platformTasks.status, ["pending", "queued"]),
+          eq(schema.posts.userId, u.id),
+          inArray(schema.posts.status, ["approved", "scheduled"]),
+          lte(schema.posts.scheduledAt, now),
         ),
       );
 
-    for (const task of tasks) {
-      const result = await dispatchPlatformTask(db, envRef, task.id);
-      if (!result.skipped) dispatched += 1;
+    totalDuePosts += duePosts.length;
+    for (const post of duePosts) {
+      const tasks = await db
+        .select()
+        .from(schema.platformTasks)
+        .where(
+          and(
+            eq(schema.platformTasks.postId, post.id),
+            inArray(schema.platformTasks.status, ["pending", "queued"]),
+          ),
+        );
+
+      for (const task of tasks) {
+        const result = await dispatchPlatformTask(db, envRef, task.id);
+        if (!result.skipped) totalDispatched += 1;
+      }
     }
   }
 
@@ -627,12 +840,17 @@ export async function runScheduledPipeline(envRef: Env, cronExpr: string) {
     JSON.stringify({
       event: "xbot.cron.completed",
       cron: cronExpr,
-      scrapedCount,
-      duePosts: duePosts.length,
-      dispatchedTasks: dispatched,
+      usersProcessed: users.length,
+      scrapedCount: totalScraped,
+      duePosts: totalDuePosts,
+      dispatchedTasks: totalDispatched,
       timestamp: now.toISOString(),
     }),
   );
 
-  return { scrapedCount, duePosts: duePosts.length, dispatchedTasks: dispatched };
+  return {
+    scrapedCount: totalScraped,
+    duePosts: totalDuePosts,
+    dispatchedTasks: totalDispatched,
+  };
 }

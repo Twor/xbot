@@ -5,9 +5,18 @@ import {
   PLATFORM_LIMITS,
   repairAndExtractJsonObject,
 } from "../server/ai";
-import { verifyAdminAllowlist } from "../server/allowlist";
+import {
+  isPrimaryOwnerEmail,
+  parseAllowlistEmails,
+  verifyAdminAllowlist,
+} from "../server/allowlist";
 import { decryptSecret, encryptSecret } from "../server/crypto";
 import { classifySignalDomain, parseRssOrAtomXml } from "../server/scraper";
+import {
+  buildOAuth2AuthorizeUrl,
+  needsOAuth2Refresh,
+  parseStoredOAuth2Credentials,
+} from "../server/social-oauth2";
 import {
   buildOAuth1AuthorizationHeader,
   parseStoredXCredentials,
@@ -112,6 +121,43 @@ describe("XBot Security & Pipeline Primitives", () => {
     expect(header).toContain("oauth_signature=");
   });
 
+  it("supports 3-legged OAuth 1.0a consumer-only storage and request_token signing", async () => {
+    const consumerOnly = parseStoredXCredentials(
+      JSON.stringify({
+        kind: "oauth1a_consumer_only",
+        apiKey: "ck_demo_123",
+        apiSecret: "cs_demo_456",
+      }),
+    );
+    expect(consumerOnly).toEqual({
+      kind: "oauth1a_consumer_only",
+      apiKey: "ck_demo_123",
+      apiSecret: "cs_demo_456",
+    });
+
+    const demoKey = "ck_demo_123";
+    const reqHeader = await buildOAuth1AuthorizationHeader({
+      method: "POST",
+      url: "https://api.twitter.com/oauth/request_token",
+      credentials: {
+        apiKey: demoKey,
+        apiSecret: "cs_demo_456",
+      },
+      extraOAuthParams: {
+        oauth_callback: "http://localhost:5173/api/x/callback",
+      },
+      nonce: "nonce_3leg_test",
+      timestampSec: "1700000000",
+    });
+
+    expect(reqHeader).toContain(`oauth_consumer_key="${demoKey}"`);
+    expect(reqHeader).toContain(
+      'oauth_callback="http%3A%2F%2Flocalhost%3A5173%2Fapi%2Fx%2Fcallback"',
+    );
+    expect(reqHeader).not.toContain("oauth_token=");
+    expect(reqHeader).toContain("oauth_signature=");
+  });
+
   it("parses RSS & Atom XML feeds and classifies AI / Finance / Indie domains", () => {
     expect(classifySignalDomain("Fed holds treasury yield steady amid Nasdaq rally").domain).toBe(
       "FINANCE",
@@ -165,5 +211,88 @@ describe("XBot Security & Pipeline Primitives", () => {
     expect(normalized.canonicalDraft).toContain("第二行");
     expect(normalized.variants.x).toContain('"Astra"');
     expect(normalized.variants.threads).toContain("同行锐评");
+  });
+
+  it("supports real 3-legged OAuth 2.0 (+ PKCE) authorize URLs, consumer-only storage, and refresh windows for X, LinkedIn & Threads", () => {
+    const xAuthUrl = buildOAuth2AuthorizeUrl({
+      provider: "x",
+      clientId: "x_oauth2_client_123",
+      callbackUrl: "http://localhost:5173/api/x/callback",
+      state: "state_x_abc",
+      codeChallenge: "pkce_s256_challenge_xyz",
+    });
+    expect(xAuthUrl).toContain("https://x.com/i/oauth2/authorize?");
+    expect(xAuthUrl).toContain("client_id=x_oauth2_client_123");
+    expect(xAuthUrl).toContain("code_challenge=pkce_s256_challenge_xyz");
+    expect(xAuthUrl).toContain("code_challenge_method=S256");
+    expect(xAuthUrl).toContain("offline.access");
+
+    const linkedinAuthUrl = buildOAuth2AuthorizeUrl({
+      provider: "linkedin",
+      clientId: "li_client_123",
+      callbackUrl: "http://localhost:5173/api/linkedin/callback",
+      state: "state_li_abc",
+    });
+    expect(linkedinAuthUrl).toContain("https://www.linkedin.com/oauth/v2/authorization?");
+    expect(linkedinAuthUrl).toContain("client_id=li_client_123");
+    expect(linkedinAuthUrl).toContain("w_member_social");
+    expect(linkedinAuthUrl).toContain("state=state_li_abc");
+
+    const threadsAuthUrl = buildOAuth2AuthorizeUrl({
+      provider: "threads",
+      clientId: "th_app_456",
+      callbackUrl: "http://localhost:5173/api/threads/callback",
+      state: "state_th_xyz",
+    });
+    expect(threadsAuthUrl).toContain("https://www.threads.com/oauth/authorize?");
+    expect(threadsAuthUrl).toContain("client_id=th_app_456");
+    expect(threadsAuthUrl).toContain("threads_content_publish");
+
+    const consumerOnly = parseStoredOAuth2Credentials(
+      "linkedin",
+      JSON.stringify({
+        kind: "oauth2_client_only",
+        provider: "linkedin",
+        clientId: "li_client_123",
+        clientSecret: "li_secret_999",
+      }),
+    );
+    expect(consumerOnly?.kind).toBe("oauth2_client_only");
+
+    const now = 1_760_000_000_000;
+    const connected = parseStoredOAuth2Credentials(
+      "threads",
+      JSON.stringify({
+        kind: "oauth2",
+        provider: "threads",
+        clientId: "th_app_456",
+        clientSecret: "th_secret_888",
+        accessToken: "th_long_lived_token",
+        expiresAtMs: now + 3 * 24 * 60 * 60 * 1000, // 3 days left (< 7 days refresh threshold)
+        externalUserId: "99887766",
+      }),
+    );
+    expect(connected?.kind).toBe("oauth2");
+    if (!connected || connected.kind !== "oauth2") {
+      throw new Error("Expected oauth2 credentials");
+    }
+    expect(needsOAuth2Refresh(connected, now)).toBe(true);
+    expect(
+      needsOAuth2Refresh(
+        { ...connected, expiresAtMs: now + 30 * 24 * 60 * 60 * 1000 },
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("distinguishes primary owner account from isolated secondary accounts", () => {
+    const rawEnvEmails = "  owner@example.com , second@example.com ; ";
+    expect(parseAllowlistEmails(rawEnvEmails)).toEqual([
+      "owner@example.com",
+      "second@example.com",
+    ]);
+    expect(isPrimaryOwnerEmail("OWNER@example.com", rawEnvEmails)).toBe(true);
+    expect(isPrimaryOwnerEmail("second@example.com", rawEnvEmails)).toBe(false);
+    expect(isPrimaryOwnerEmail("outsider@example.com", rawEnvEmails)).toBe(false);
   });
 });

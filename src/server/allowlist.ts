@@ -27,14 +27,28 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+export function parseAllowlistEmails(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[,\n;]+/)
+    .map((item) => normalizeEmail(item))
+    .filter(Boolean);
+}
+
+export function isPrimaryOwnerEmail(email: string, adminEmailEnv: string | undefined): boolean {
+  const list = parseAllowlistEmails(adminEmailEnv);
+  if (list.length === 0) return false;
+  return normalizeEmail(email) === list[0];
+}
+
 export async function verifyAdminAllowlist(
   input: { email: string; password: string },
   config: AllowlistConfig,
 ): Promise<AllowlistResult> {
-  const configuredEmail = normalizeEmail(config.adminEmail ?? "");
+  const allowedEmails = parseAllowlistEmails(config.adminEmail);
   const configuredPassword = config.adminPassword ?? "";
 
-  if (!configuredEmail || !configuredPassword) {
+  if (allowedEmails.length === 0 || !configuredPassword) {
     return {
       allowed: false,
       status: 500,
@@ -43,12 +57,16 @@ export async function verifyAdminAllowlist(
   }
 
   const candidateEmail = normalizeEmail(input.email ?? "");
-  const [emailMatches, passwordMatches] = await Promise.all([
-    timingSafeStringEqual(candidateEmail, configuredEmail),
-    timingSafeStringEqual(input.password ?? "", configuredPassword),
-  ]);
+  const matchChecks = await Promise.all(
+    allowedEmails.map((allowed) => timingSafeStringEqual(candidateEmail, allowed)),
+  );
+  const matchedIdx = matchChecks.findIndex(Boolean);
+  const passwordMatches = await timingSafeStringEqual(
+    input.password ?? "",
+    configuredPassword,
+  );
 
-  if (!emailMatches) {
+  if (matchedIdx === -1) {
     return {
       allowed: false,
       status: 403,
@@ -64,5 +82,5 @@ export async function verifyAdminAllowlist(
     };
   }
 
-  return { allowed: true, email: configuredEmail };
+  return { allowed: true, email: allowedEmails[matchedIdx]! };
 }

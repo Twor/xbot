@@ -12,6 +12,9 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiLinkedinCallbackRouteImport } from './routes/api/linkedin/callback'
+import { Route as ApiThreadsCallbackRouteImport } from './routes/api/threads/callback'
+import { Route as ApiXCallbackRouteImport } from './routes/api/x/callback'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -28,35 +31,81 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiLinkedinCallbackRoute = ApiLinkedinCallbackRouteImport.update({
+  id: '/api/linkedin/callback',
+  path: '/api/linkedin/callback',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiThreadsCallbackRoute = ApiThreadsCallbackRouteImport.update({
+  id: '/api/threads/callback',
+  path: '/api/threads/callback',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiXCallbackRoute = ApiXCallbackRouteImport.update({
+  id: '/api/x/callback',
+  path: '/api/x/callback',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/linkedin/callback': typeof ApiLinkedinCallbackRoute
+  '/api/threads/callback': typeof ApiThreadsCallbackRoute
+  '/api/x/callback': typeof ApiXCallbackRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/linkedin/callback': typeof ApiLinkedinCallbackRoute
+  '/api/threads/callback': typeof ApiThreadsCallbackRoute
+  '/api/x/callback': typeof ApiXCallbackRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/login': typeof LoginRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/linkedin/callback': typeof ApiLinkedinCallbackRoute
+  '/api/threads/callback': typeof ApiThreadsCallbackRoute
+  '/api/x/callback': typeof ApiXCallbackRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/login' | '/api/auth/$'
+  fullPaths:
+    | '/'
+    | '/login'
+    | '/api/auth/$'
+    | '/api/linkedin/callback'
+    | '/api/threads/callback'
+    | '/api/x/callback'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/login' | '/api/auth/$'
-  id: '__root__' | '/' | '/login' | '/api/auth/$'
+  to:
+    | '/'
+    | '/login'
+    | '/api/auth/$'
+    | '/api/linkedin/callback'
+    | '/api/threads/callback'
+    | '/api/x/callback'
+  id:
+    | '__root__'
+    | '/'
+    | '/login'
+    | '/api/auth/$'
+    | '/api/linkedin/callback'
+    | '/api/threads/callback'
+    | '/api/x/callback'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   LoginRoute: typeof LoginRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiLinkedinCallbackRoute: typeof ApiLinkedinCallbackRoute
+  ApiThreadsCallbackRoute: typeof ApiThreadsCallbackRoute
+  ApiXCallbackRoute: typeof ApiXCallbackRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -82,6 +131,27 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/linkedin/callback': {
+      id: '/api/linkedin/callback'
+      path: '/api/linkedin/callback'
+      fullPath: '/api/linkedin/callback'
+      preLoaderRoute: typeof ApiLinkedinCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/threads/callback': {
+      id: '/api/threads/callback'
+      path: '/api/threads/callback'
+      fullPath: '/api/threads/callback'
+      preLoaderRoute: typeof ApiThreadsCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/x/callback': {
+      id: '/api/x/callback'
+      path: '/api/x/callback'
+      fullPath: '/api/x/callback'
+      preLoaderRoute: typeof ApiXCallbackRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -89,6 +159,9 @@ const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   LoginRoute: LoginRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiLinkedinCallbackRoute: ApiLinkedinCallbackRoute,
+  ApiThreadsCallbackRoute: ApiThreadsCallbackRoute,
+  ApiXCallbackRoute: ApiXCallbackRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

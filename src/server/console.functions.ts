@@ -1,32 +1,51 @@
 import { env } from "cloudflare:workers";
 import { createServerFn } from "@tanstack/react-start";
 import { getRequest } from "@tanstack/react-start/server";
-import { desc, eq, inArray } from "drizzle-orm";
+import { hashPassword } from "better-auth/crypto";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { z } from "zod";
+import { DEFAULT_CROSSPOST_RULE } from "@/lib/crosspost-rule";
 import { PLATFORM_LIMITS } from "@/lib/platforms";
 import { DEFAULT_CHINESE_SYSTEM_PROMPT, generateOmniChannelDraft } from "./ai";
-import { getAdminSession } from "./auth";
+import {
+  getAdminSession,
+  isPrimaryOwnerEmail,
+  provisionAuthorizedAccount,
+} from "./auth";
 import { decryptSecret, encryptSecret } from "./crypto";
 import { getDb, schema } from "./db";
 import { PLATFORMS, type PlatformId } from "./db/schema";
 import { adminAuthMiddleware } from "./middleware";
 import {
   dispatchPlatformTask,
-  ensureSeedConfiguration,
+  ensureUserConfiguration,
   ingestLiveScrapedSignals,
   runScheduledPipeline,
   syncParentPostStatus,
 } from "./pipeline";
+import {
+  buildOAuth2AuthorizeUrl,
+  generatePkcePair,
+  OFFICIAL_OAUTH_ENDPOINTS,
+  parseStoredOAuth2Credentials,
+  refreshOAuth2IfNeeded,
+  verifyOAuth2Connection,
+} from "./social-oauth2";
+import {
+  parseStoredXCredentials,
+  requestXOAuth1Token,
+  verifyXCredentials,
+} from "./x-oauth1";
 
-async function ensureLeafShowcaseSeeded() {
+async function ensureLeafShowcaseSeeded(userId: string) {
   const db = getDb();
-  const existingThreads = await db
-    .select({ id: schema.platformTasks.id })
-    .from(schema.platformTasks)
-    .where(eq(schema.platformTasks.platform, "threads"))
+  const existingPosts = await db
+    .select({ id: schema.posts.id })
+    .from(schema.posts)
+    .where(eq(schema.posts.userId, userId))
     .limit(1);
 
-  if (existingThreads.length > 0) return;
+  if (existingPosts.length > 0) return;
 
   const now = new Date();
   const karpathyId = crypto.randomUUID();
@@ -40,6 +59,7 @@ async function ensureLeafShowcaseSeeded() {
   await db.insert(schema.posts).values([
     {
       id: karpathyId,
+      userId,
       sourceTitle: "@karpathy · Context Engineering 编译器优化",
       sourceUrl: "https://x.com/karpathy/status/1900104",
       rawContent:
@@ -55,6 +75,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: discoverId,
+      userId,
       sourceTitle: "@0x_Discover · Open-weight SWE-bench Verified 78%",
       sourceUrl: "https://x.com/0x_Discover/status/1900105",
       rawContent:
@@ -70,6 +91,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: levelsId,
+      userId,
       sourceTitle: "Reply → @levelsio",
       sourceUrl: "https://x.com/levelsio/status/1900106",
       rawContent:
@@ -84,6 +106,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: postedXId,
+      userId,
       sourceTitle: "@angus_ai · Lightweight job queue shipped",
       sourceUrl: "https://x.com/angus_ai/status/1900090",
       rawContent:
@@ -98,6 +121,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: timeoutXId,
+      userId,
       sourceTitle: "HTTP 504 · 防重锁定核验项",
       rawContent:
         "边缘网关调用 X API v2 /2/tweets 时发生上游 504 Gateway Timeout，为防止重复发推已进入 UNKNOWN 锁定保护态。",
@@ -110,6 +134,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: sqliteHnId,
+      userId,
       sourceTitle: "HACKER NEWS · SQLITE 3.51",
       sourceUrl: "https://news.ycombinator.com/item?id=429901",
       rawContent:
@@ -123,6 +148,7 @@ async function ensureLeafShowcaseSeeded() {
     },
     {
       id: postedThreadsId,
+      userId,
       sourceTitle: "@angus_threads · 自动化极简工作流",
       rawContent:
         "把每天刷资讯+写推的流程自动化以后，每周省出 5 个小时写核心代码，分享一下我的极简工作流...",
@@ -240,33 +266,45 @@ async function ensureLeafShowcaseSeeded() {
       status: "published",
       attempts: 1,
       externalPostId: "th_998120",
-      externalPostUrl: "https://www.threads.net/",
+      externalPostUrl: "https://www.threads.com/",
       publishedAt: new Date(now.getTime() - 150 * 60_000),
       updatedAt: new Date(now.getTime() - 150 * 60_000),
     },
   ]);
 }
 
-async function resolveAiRuntimeConfig(db: ReturnType<typeof getDb>) {
+async function resolveAiRuntimeConfig(
+  db: ReturnType<typeof getDb>,
+  userId: string,
+  userEmail: string,
+) {
   const aiRow = await db.query.aiSettings.findFirst({
-    where: eq(schema.aiSettings.id, "default"),
+    where: eq(schema.aiSettings.userId, userId),
   });
 
-  let apiKey = env.AI_API_KEY?.trim() ?? "";
+  const isOwner = isPrimaryOwnerEmail(userEmail, env.ADMIN_EMAIL);
+  let apiKey = isOwner ? env.AI_API_KEY?.trim() ?? "" : "";
   if (aiRow?.apiKeyEncrypted && env.TOKEN_ENCRYPTION_KEY) {
     try {
       apiKey = await decryptSecret(aiRow.apiKeyEncrypted, env.TOKEN_ENCRYPTION_KEY);
     } catch {
-      // fallback to env.AI_API_KEY
+      // fallback only for primary owner env key
     }
   }
 
   return {
     aiRow,
+    isOwner,
     config: {
-      baseUrl: aiRow?.baseUrl || env.AI_BASE_URL || "https://api.openai.com/v1",
+      baseUrl:
+        aiRow?.baseUrl ||
+        (isOwner ? env.AI_BASE_URL : undefined) ||
+        "https://api.openai.com/v1",
       apiKey,
-      model: aiRow?.model || env.AI_MODEL || "gpt-4.1-mini",
+      model:
+        aiRow?.model ||
+        (isOwner ? env.AI_MODEL : undefined) ||
+        "gpt-4.1-mini",
       systemPrompt: aiRow?.systemPrompt || DEFAULT_CHINESE_SYSTEM_PROMPT,
     },
   };
@@ -291,15 +329,40 @@ export const getConsoleSnapshotFn = createServerFn({ method: "GET" })
   .middleware([adminAuthMiddleware])
   .handler(async ({ context }) => {
     const db = getDb();
-    await ensureSeedConfiguration(db, env);
-    await ensureLeafShowcaseSeeded();
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    const isOwner = isPrimaryOwnerEmail(userEmail, env.ADMIN_EMAIL);
 
-    const [allPosts, allTasks, adapters, aiRow] = await Promise.all([
-      db.select().from(schema.posts).orderBy(desc(schema.posts.createdAt)),
-      db.select().from(schema.platformTasks).orderBy(desc(schema.platformTasks.updatedAt)),
-      db.select().from(schema.platformAdapters),
-      db.query.aiSettings.findFirst({ where: eq(schema.aiSettings.id, "default") }),
+    await ensureUserConfiguration(db, env, userId, userEmail);
+    await ensureLeafShowcaseSeeded(userId);
+
+    const [allPosts, adapters, aiRow, currentUserRow] = await Promise.all([
+      db
+        .select()
+        .from(schema.posts)
+        .where(eq(schema.posts.userId, userId))
+        .orderBy(desc(schema.posts.createdAt)),
+      db
+        .select()
+        .from(schema.platformAdapters)
+        .where(eq(schema.platformAdapters.userId, userId)),
+      db.query.aiSettings.findFirst({
+        where: eq(schema.aiSettings.userId, userId),
+      }),
+      db.query.user.findFirst({
+        where: eq(schema.user.id, userId),
+      }),
     ]);
+
+    const userPostIds = allPosts.map((p) => p.id);
+    const allTasks =
+      userPostIds.length > 0
+        ? await db
+            .select()
+            .from(schema.platformTasks)
+            .where(inArray(schema.platformTasks.postId, userPostIds))
+            .orderBy(desc(schema.platformTasks.updatedAt))
+        : [];
 
     const tasksByPost = new Map<string, typeof allTasks>();
     for (const task of allTasks) {
@@ -318,29 +381,101 @@ export const getConsoleSnapshotFn = createServerFn({ method: "GET" })
       })),
     }));
 
-    const hasEnvAiKey = Boolean(env.AI_API_KEY?.trim());
+    const hasEnvAiKey = isOwner && Boolean(env.AI_API_KEY?.trim());
     const hasDbAiKey = Boolean(aiRow?.apiKeyEncrypted);
 
+    const adapterViews = await Promise.all(
+      adapters.map(async (a) => {
+        let credentialStatus: "connected" | "consumer_only" | "none" = "none";
+        if (a.credentialsEncrypted) {
+          if (
+            (a.platform === "x" || a.platform === "linkedin" || a.platform === "threads") &&
+            env.TOKEN_ENCRYPTION_KEY
+          ) {
+            try {
+              const dec = await decryptSecret(a.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+              const parsed = parseStoredOAuth2Credentials(a.platform, dec);
+              if (parsed?.kind === "oauth2" || parsed?.kind === "bearer") {
+                credentialStatus = "connected";
+              } else if (parsed?.kind === "oauth2_client_only") {
+                credentialStatus = "consumer_only";
+              } else if (a.platform === "x") {
+                const legacyX = parseStoredXCredentials(dec);
+                if (legacyX?.kind === "oauth1a") {
+                  credentialStatus = "connected";
+                }
+              }
+            } catch {
+              credentialStatus = "none";
+            }
+          } else {
+            credentialStatus = "connected";
+          }
+        }
+        return {
+          id: a.id,
+          platform: a.platform,
+          handle: a.handle,
+          displayName: a.displayName,
+          enabled: a.enabled,
+          hasCredentials: credentialStatus === "connected",
+          hasConsumerKeys: credentialStatus === "connected" || credentialStatus === "consumer_only",
+          credentialStatus,
+          dailyQuotaLimit: a.dailyQuotaLimit,
+          dailyQuotaUsed: a.dailyQuotaUsed,
+          lastError: a.lastError,
+        };
+      }),
+    );
+
+    const authorizedUsers = isOwner
+      ? (await db.select().from(schema.user).orderBy(desc(schema.user.createdAt))).map((u) => ({
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          isOwner: isPrimaryOwnerEmail(u.email, env.ADMIN_EMAIL),
+          createdAtIso: u.createdAt.toISOString(),
+        }))
+      : [
+          {
+            id: userId,
+            name: currentUserRow?.name ?? context.session.user.name,
+            email: userEmail,
+            isOwner: false,
+            createdAtIso: (currentUserRow?.createdAt ?? new Date()).toISOString(),
+          },
+        ];
+
     return {
-      adminEmail: context.session.user.email,
+      adminEmail: userEmail,
+      currentUser: {
+        id: userId,
+        name: currentUserRow?.name ?? context.session.user.name,
+        email: userEmail,
+        isOwner,
+      },
+      authorizedUsers,
       posts: postsWithTasks,
-      adapters: adapters.map((a) => ({
-        id: a.id,
-        platform: a.platform,
-        handle: a.handle,
-        displayName: a.displayName,
-        enabled: a.enabled,
-        hasCredentials: Boolean(a.credentialsEncrypted),
-        dailyQuotaLimit: a.dailyQuotaLimit,
-        dailyQuotaUsed: a.dailyQuotaUsed,
-        lastError: a.lastError,
-      })),
+      adapters: adapterViews,
       aiSettings: {
         providerName: aiRow?.providerName ?? "Custom OpenAI-Compatible",
-        baseUrl: aiRow?.baseUrl || env.AI_BASE_URL || "https://api.openai.com/v1",
-        model: aiRow?.model || env.AI_MODEL || "gpt-4.1-mini",
-        systemPrompt: aiRow?.systemPrompt ?? "",
+        baseUrl:
+          aiRow?.baseUrl ||
+          (isOwner ? env.AI_BASE_URL : undefined) ||
+          "https://api.openai.com/v1",
+        model:
+          aiRow?.model ||
+          (isOwner ? env.AI_MODEL : undefined) ||
+          "gpt-4.1-mini",
+        systemPrompt: aiRow?.systemPrompt ?? DEFAULT_CHINESE_SYSTEM_PROMPT,
         minAutoApproveScore: aiRow?.minAutoApproveScore ?? 80,
+        uiLang: (aiRow?.uiLang === "en" ? "en" : "zh") as "zh" | "en",
+        isPaused: Boolean(aiRow?.isPaused),
+        postIntervalMin: aiRow?.postIntervalMin ?? 15,
+        postIntervalMax: aiRow?.postIntervalMax ?? 30,
+        cronSchedule: aiRow?.cronSchedule || "0 */2 * * *",
+        crosspostRule: aiRow?.crosspostRule || DEFAULT_CROSSPOST_RULE,
+        customRssUrls: aiRow?.customRssUrls ?? "",
         hasApiKey: hasDbAiKey || hasEnvAiKey,
         keySource: hasDbAiKey
           ? ("d1_encrypted" as const)
@@ -370,10 +505,12 @@ const AiDeriveInput = z.object({
 export const aiDeriveDraftFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(AiDeriveInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
-    await ensureSeedConfiguration(db, env);
-    const { config } = await resolveAiRuntimeConfig(db);
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
+    const { config } = await resolveAiRuntimeConfig(db, userId, userEmail);
 
     const hintInstruction =
       data.styleHint === "translate_en"
@@ -436,9 +573,11 @@ const SaveComposerPostInput = z.object({
 export const saveComposerPostFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(SaveComposerPostInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
-    await ensureSeedConfiguration(db, env);
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
     const now = new Date();
     const scheduledAt =
       data.scheduleMinutesFromNow !== undefined && data.scheduleMinutesFromNow > 0
@@ -446,6 +585,16 @@ export const saveComposerPostFn = createServerFn({ method: "POST" })
         : now;
 
     if (data.postId) {
+      const owned = await db.query.posts.findFirst({
+        where: and(
+          eq(schema.posts.id, data.postId),
+          eq(schema.posts.userId, userId),
+        ),
+      });
+      if (!owned) {
+        throw new Error("无权编辑其他账号的内容");
+      }
+
       await db
         .update(schema.posts)
         .set({
@@ -457,7 +606,7 @@ export const saveComposerPostFn = createServerFn({ method: "POST" })
           scheduledAt,
           updatedAt: now,
         })
-        .where(eq(schema.posts.id, data.postId));
+        .where(and(eq(schema.posts.id, data.postId), eq(schema.posts.userId, userId)));
 
       const existingTasks = await db
         .select()
@@ -508,7 +657,7 @@ export const saveComposerPostFn = createServerFn({ method: "POST" })
       return { postId: data.postId, count: data.platforms.length };
     }
 
-    const { aiRow, config } = await resolveAiRuntimeConfig(db);
+    const { aiRow, config } = await resolveAiRuntimeConfig(db, userId, userEmail);
     const scored = await generateOmniChannelDraft(
       {
         sourceTitle: data.sourceTitle,
@@ -523,6 +672,7 @@ export const saveComposerPostFn = createServerFn({ method: "POST" })
     const postId = crypto.randomUUID();
     await db.insert(schema.posts).values({
       id: postId,
+      userId,
       sourceTitle: data.sourceTitle,
       sourceUrl: data.sourceUrl || null,
       rawContent: data.rawContent,
@@ -561,9 +711,16 @@ const DiscardPostInput = z.object({
 export const discardPostFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(DiscardPostInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
-    await db.delete(schema.posts).where(eq(schema.posts.id, data.postId));
+    await db
+      .delete(schema.posts)
+      .where(
+        and(
+          eq(schema.posts.id, data.postId),
+          eq(schema.posts.userId, context.session.user.id),
+        ),
+      );
     return { ok: true };
   });
 
@@ -574,12 +731,20 @@ const PublishSingleTaskInput = z.object({
 export const publishSingleTaskFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(PublishSingleTaskInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
     const task = await db.query.platformTasks.findFirst({
       where: eq(schema.platformTasks.id, data.taskId),
     });
     if (!task) throw new Error("Task not found");
+
+    const parent = await db.query.posts.findFirst({
+      where: and(
+        eq(schema.posts.id, task.postId),
+        eq(schema.posts.userId, context.session.user.id),
+      ),
+    });
+    if (!parent) throw new Error("无权操作其他账号的任务");
 
     const res = await dispatchPlatformTask(db, env, task.id);
     await syncParentPostStatus(db, task.postId);
@@ -593,8 +758,16 @@ const PublishPostInput = z.object({
 export const publishPostNowFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(PublishPostInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
+    const parent = await db.query.posts.findFirst({
+      where: and(
+        eq(schema.posts.id, data.postId),
+        eq(schema.posts.userId, context.session.user.id),
+      ),
+    });
+    if (!parent) throw new Error("无权发布其他账号的内容");
+
     const tasks = await db
       .select()
       .from(schema.platformTasks)
@@ -619,12 +792,20 @@ const ResolveUnknownInput = z.object({
 export const resolveUnknownTaskFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(ResolveUnknownInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
     const task = await db.query.platformTasks.findFirst({
       where: eq(schema.platformTasks.id, data.taskId),
     });
     if (!task) throw new Error("Task not found");
+
+    const parent = await db.query.posts.findFirst({
+      where: and(
+        eq(schema.posts.id, task.postId),
+        eq(schema.posts.userId, context.session.user.id),
+      ),
+    });
+    if (!parent) throw new Error("无权核验其他账号的任务");
 
     const now = new Date();
     await db
@@ -651,9 +832,11 @@ const RunScrapeInput = z
 export const runScrapeNowFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(RunScrapeInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
-    await ensureSeedConfiguration(db, env);
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
 
     const customRssUrls = data?.customRssUrl
       ? data.customRssUrl
@@ -663,6 +846,8 @@ export const runScrapeNowFn = createServerFn({ method: "POST" })
       : [];
 
     const inserted = await ingestLiveScrapedSignals(db, env, {
+      userId,
+      userEmail,
       maxPick: 2,
       customRssUrls,
     });
@@ -692,12 +877,29 @@ export const runScrapeNowFn = createServerFn({ method: "POST" })
 
 export const clearOldTweetsFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
-  .handler(async () => {
+  .handler(async ({ context }) => {
     const db = getDb();
+    const userPosts = await db
+      .select({ id: schema.posts.id })
+      .from(schema.posts)
+      .where(eq(schema.posts.userId, context.session.user.id));
+
+    if (userPosts.length === 0) {
+      return { cleared: 0 };
+    }
+
     const tasks = await db
       .select({ id: schema.platformTasks.id })
       .from(schema.platformTasks)
-      .where(eq(schema.platformTasks.status, "failed"));
+      .where(
+        and(
+          inArray(
+            schema.platformTasks.postId,
+            userPosts.map((p) => p.id),
+          ),
+          eq(schema.platformTasks.status, "failed"),
+        ),
+      );
 
     if (tasks.length > 0) {
       await db
@@ -722,17 +924,28 @@ const UpdateAdapterInput = z.object({
     .object({
       apiKey: z.string().trim().min(1),
       apiSecret: z.string().trim().min(1),
-      accessToken: z.string().trim().min(1),
-      accessTokenSecret: z.string().trim().min(1),
+      accessToken: z.string().trim().optional(),
+      accessTokenSecret: z.string().trim().optional(),
     })
     .optional(),
+  oauth2: z
+    .object({
+      provider: z.enum(["x", "linkedin", "threads"]),
+      clientId: z.string().trim().optional(),
+      clientSecret: z.string().trim().optional(),
+      accessToken: z.string().trim().optional(),
+      externalUserId: z.string().trim().optional(),
+    })
+    .optional(),
+  clearCredentials: z.boolean().optional(),
 });
 
 export const updateAdapterFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(UpdateAdapterInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
+    const userId = context.session.user.id;
     const patch: Partial<typeof schema.platformAdapters.$inferInsert> = {
       enabled: data.enabled,
       handle: data.handle,
@@ -743,28 +956,498 @@ export const updateAdapterFn = createServerFn({ method: "POST" })
       patch.dailyQuotaLimit = data.dailyQuotaLimit;
     }
 
-    if (data.oauth1a) {
-      const serialized = JSON.stringify({
-        kind: "oauth1a",
-        ...data.oauth1a,
-      });
+    if (data.clearCredentials) {
+      patch.credentialsEncrypted = null;
+      patch.lastError = null;
+    } else if (data.oauth1a) {
+      const hasFull4Tuple = Boolean(
+        data.oauth1a.accessToken?.trim() && data.oauth1a.accessTokenSecret?.trim(),
+      );
+      const serialized = hasFull4Tuple
+        ? JSON.stringify({
+            kind: "oauth1a",
+            apiKey: data.oauth1a.apiKey.trim(),
+            apiSecret: data.oauth1a.apiSecret.trim(),
+            accessToken: data.oauth1a.accessToken!.trim(),
+            accessTokenSecret: data.oauth1a.accessTokenSecret!.trim(),
+          })
+        : JSON.stringify({
+            kind: "oauth1a_consumer_only",
+            apiKey: data.oauth1a.apiKey.trim(),
+            apiSecret: data.oauth1a.apiSecret.trim(),
+          });
       patch.credentialsEncrypted = await encryptSecret(
         serialized,
         env.TOKEN_ENCRYPTION_KEY,
       );
+      patch.lastError = null;
+    } else if (data.oauth2) {
+      const hasToken = Boolean(data.oauth2.accessToken?.trim());
+      const hasClient =
+        data.oauth2.provider === "x"
+          ? Boolean(data.oauth2.clientId?.trim())
+          : Boolean(data.oauth2.clientId?.trim() && data.oauth2.clientSecret?.trim());
+      if (hasToken) {
+        const serialized = JSON.stringify({
+          kind: "oauth2",
+          provider: data.oauth2.provider,
+          ...(data.oauth2.clientId?.trim() ? { clientId: data.oauth2.clientId.trim() } : {}),
+          ...(data.oauth2.clientSecret?.trim()
+            ? { clientSecret: data.oauth2.clientSecret.trim() }
+            : {}),
+          accessToken: data.oauth2.accessToken!.trim(),
+          ...(data.oauth2.externalUserId?.trim()
+            ? { externalUserId: data.oauth2.externalUserId.trim() }
+            : {}),
+        });
+        patch.credentialsEncrypted = await encryptSecret(
+          serialized,
+          env.TOKEN_ENCRYPTION_KEY,
+        );
+        patch.lastError = null;
+      } else if (hasClient) {
+        const trimmedSecret = data.oauth2.clientSecret?.trim();
+        const serialized = JSON.stringify({
+          kind: "oauth2_client_only",
+          provider: data.oauth2.provider,
+          clientId: data.oauth2.clientId!.trim(),
+          ...(trimmedSecret ? { clientSecret: trimmedSecret } : {}),
+        });
+        patch.credentialsEncrypted = await encryptSecret(
+          serialized,
+          env.TOKEN_ENCRYPTION_KEY,
+        );
+        patch.lastError = null;
+      }
     } else if (data.apiToken && data.apiToken.length > 0) {
       patch.credentialsEncrypted = await encryptSecret(
         data.apiToken,
+        env.TOKEN_ENCRYPTION_KEY,
+      );
+      patch.lastError = null;
+    }
+
+    await db
+      .update(schema.platformAdapters)
+      .set(patch)
+      .where(
+        and(
+          eq(schema.platformAdapters.id, data.adapterId),
+          eq(schema.platformAdapters.userId, userId),
+        ),
+      );
+
+    return { ok: true };
+  });
+
+const StartXOAuthInput = z.object({
+  apiKey: z.string().trim().optional(),
+  apiSecret: z.string().trim().optional(),
+  handle: z.string().trim().optional(),
+  dailyQuotaLimit: z.number().int().min(1).max(500).optional(),
+});
+
+export const startXOAuthConnectFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(StartXOAuthInput)
+  .handler(async ({ data, context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
+
+    const xRow = await db.query.platformAdapters.findFirst({
+      where: and(
+        eq(schema.platformAdapters.userId, userId),
+        eq(schema.platformAdapters.platform, "x"),
+      ),
+    });
+
+    let apiKey = data.apiKey?.trim() ?? "";
+    let apiSecret = data.apiSecret?.trim() ?? "";
+
+    if ((!apiKey || !apiSecret) && xRow?.credentialsEncrypted) {
+      try {
+        const decrypted = await decryptSecret(xRow.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+        const parsed = parseStoredXCredentials(decrypted);
+        if (parsed?.kind === "oauth1a" || parsed?.kind === "oauth1a_consumer_only") {
+          apiKey = apiKey || parsed.apiKey;
+          apiSecret = apiSecret || parsed.apiSecret;
+        }
+      } catch {
+        // ignore decrypt error
+      }
+    }
+
+    if (!apiKey || !apiSecret) {
+      throw new Error("请先填写 Consumer Key (API Key) 与 Consumer Key Secret");
+    }
+
+    // Persist Consumer Key + Secret immediately so user doesn't have to re-type if X Portal callback needs setup
+    if (data.apiKey?.trim() && data.apiSecret?.trim() && xRow) {
+      let existingAccess: { accessToken?: string; accessTokenSecret?: string } = {};
+      if (xRow.credentialsEncrypted) {
+        try {
+          const dec = await decryptSecret(xRow.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+          const parsed = parseStoredXCredentials(dec);
+          if (parsed?.kind === "oauth1a" && parsed.apiKey === apiKey) {
+            existingAccess = {
+              accessToken: parsed.accessToken,
+              accessTokenSecret: parsed.accessTokenSecret,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const payload =
+        existingAccess.accessToken && existingAccess.accessTokenSecret
+          ? {
+              kind: "oauth1a",
+              apiKey,
+              apiSecret,
+              accessToken: existingAccess.accessToken,
+              accessTokenSecret: existingAccess.accessTokenSecret,
+            }
+          : {
+              kind: "oauth1a_consumer_only",
+              apiKey,
+              apiSecret,
+            };
+
+      await db
+        .update(schema.platformAdapters)
+        .set({
+          ...(data.handle ? { handle: data.handle } : {}),
+          ...(data.dailyQuotaLimit !== undefined ? { dailyQuotaLimit: data.dailyQuotaLimit } : {}),
+          credentialsEncrypted: await encryptSecret(
+            JSON.stringify(payload),
+            env.TOKEN_ENCRYPTION_KEY,
+          ),
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformAdapters.id, xRow.id));
+    }
+
+    const request = getRequest();
+    const callbackUrl = new URL("/api/x/callback", request.url).toString();
+
+    const tokenRes = await requestXOAuth1Token({
+      apiKey,
+      apiSecret,
+      callbackUrl,
+    });
+
+    const encryptedHandshake = await encryptSecret(
+      JSON.stringify({
+        userId,
+        apiKey,
+        apiSecret,
+        oauthTokenSecret: tokenRes.oauthTokenSecret,
+      }),
+      env.TOKEN_ENCRYPTION_KEY,
+    );
+
+    const now = new Date();
+    await db.insert(schema.verification).values({
+      id: crypto.randomUUID(),
+      identifier: `x_oauth1:${tokenRes.oauthToken}`,
+      value: encryptedHandshake,
+      expiresAt: new Date(now.getTime() + 10 * 60_000),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return {
+      authorizeUrl: tokenRes.authorizeUrl,
+      callbackUrl,
+    };
+  });
+
+export const testXConnectionFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .handler(async ({ context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const xRow = await db.query.platformAdapters.findFirst({
+      where: and(
+        eq(schema.platformAdapters.userId, userId),
+        eq(schema.platformAdapters.platform, "x"),
+      ),
+    });
+
+    if (!xRow?.credentialsEncrypted) {
+      throw new Error("尚未配置 X 授权凭据，请先点击「连接 X 账号」完成授权");
+    }
+
+    const decrypted = await decryptSecret(xRow.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+    const parsed = parseStoredXCredentials(decrypted);
+    if (!parsed) {
+      throw new Error("存储的 X 凭据无法解析，请重新连接");
+    }
+
+    const verified = await verifyXCredentials(parsed);
+    await db
+      .update(schema.platformAdapters)
+      .set({
+        enabled: true,
+        handle: verified.handle,
+        lastError: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.platformAdapters.id, xRow.id));
+
+    return verified;
+  });
+
+const StartSocialOAuthInput = z.object({
+  provider: z.enum(["x", "linkedin", "threads"]),
+  clientId: z.string().trim().optional(),
+  clientSecret: z.string().trim().optional(),
+  handle: z.string().trim().optional(),
+  dailyQuotaLimit: z.number().int().min(1).max(500).optional(),
+});
+
+export const startSocialOAuthConnectFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(StartSocialOAuthInput)
+  .handler(async ({ data, context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
+
+    const row = await db.query.platformAdapters.findFirst({
+      where: and(
+        eq(schema.platformAdapters.userId, userId),
+        eq(schema.platformAdapters.platform, data.provider),
+      ),
+    });
+
+    let clientId = data.clientId?.trim() ?? "";
+    let clientSecret = data.clientSecret?.trim() ?? "";
+
+    if ((!clientId || !clientSecret) && row?.credentialsEncrypted) {
+      try {
+        const decrypted = await decryptSecret(
+          row.credentialsEncrypted,
+          env.TOKEN_ENCRYPTION_KEY,
+        );
+        const parsed = parseStoredOAuth2Credentials(data.provider, decrypted);
+        if (parsed?.kind === "oauth2" || parsed?.kind === "oauth2_client_only") {
+          clientId = clientId || parsed.clientId || "";
+          clientSecret = clientSecret || parsed.clientSecret || "";
+        }
+      } catch {
+        // ignore decrypt error
+      }
+    }
+
+    const label = OFFICIAL_OAUTH_ENDPOINTS[data.provider].label;
+    if (!clientId) {
+      throw new Error(
+        data.provider === "x"
+          ? "请先填写 X OAuth 2.0 Client ID（在 X Developer Portal → Keys and Tokens → OAuth 2.0 Client ID and Client Secret 获取）"
+          : data.provider === "linkedin"
+            ? "请先填写 LinkedIn Client ID 与 Client Secret"
+            : "请先填写 Threads App ID 与 Threads App Secret",
+      );
+    }
+    if (data.provider !== "x" && !clientSecret) {
+      throw new Error(
+        data.provider === "linkedin"
+          ? "请先填写 LinkedIn Client Secret"
+          : "请先填写 Threads App Secret",
+      );
+    }
+
+    // Persist Client ID (& optional Secret for X PKCE) immediately so user doesn't have to re-enter them
+    if (data.clientId?.trim() && row) {
+      let existingFull: {
+        accessToken?: string;
+        refreshToken?: string;
+        expiresAtMs?: number;
+        externalUserId?: string;
+      } = {};
+      if (row.credentialsEncrypted) {
+        try {
+          const dec = await decryptSecret(row.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+          const parsed = parseStoredOAuth2Credentials(data.provider, dec);
+          if (parsed?.kind === "oauth2" && parsed.clientId === clientId) {
+            existingFull = {
+              accessToken: parsed.accessToken,
+              refreshToken: parsed.refreshToken,
+              expiresAtMs: parsed.expiresAtMs,
+              externalUserId: parsed.externalUserId,
+            };
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      const payload = existingFull.accessToken
+        ? {
+            kind: "oauth2",
+            provider: data.provider,
+            clientId,
+            ...(clientSecret ? { clientSecret } : {}),
+            ...existingFull,
+          }
+        : {
+            kind: "oauth2_client_only",
+            provider: data.provider,
+            clientId,
+            ...(clientSecret ? { clientSecret } : {}),
+          };
+
+      await db
+        .update(schema.platformAdapters)
+        .set({
+          ...(data.handle ? { handle: data.handle } : {}),
+          ...(data.dailyQuotaLimit !== undefined
+            ? { dailyQuotaLimit: data.dailyQuotaLimit }
+            : {}),
+          credentialsEncrypted: await encryptSecret(
+            JSON.stringify(payload),
+            env.TOKEN_ENCRYPTION_KEY,
+          ),
+          lastError: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(schema.platformAdapters.id, row.id));
+    }
+
+    const request = getRequest();
+    const callbackUrl = new URL(`/api/${data.provider}/callback`, request.url).toString();
+    const state = crypto.randomUUID().replace(/-/g, "");
+    const pkce = data.provider === "x" ? await generatePkcePair() : undefined;
+
+    const authorizeUrl = buildOAuth2AuthorizeUrl({
+      provider: data.provider,
+      clientId,
+      callbackUrl,
+      state,
+      codeChallenge: pkce?.codeChallenge,
+    });
+
+    const encryptedHandshake = await encryptSecret(
+      JSON.stringify({
+        userId,
+        clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        callbackUrl,
+        ...(pkce ? { codeVerifier: pkce.codeVerifier } : {}),
+      }),
+      env.TOKEN_ENCRYPTION_KEY,
+    );
+
+    const now = new Date();
+    await db.insert(schema.verification).values({
+      id: crypto.randomUUID(),
+      identifier: `oauth2_${data.provider}:${state}`,
+      value: encryptedHandshake,
+      expiresAt: new Date(now.getTime() + 10 * 60_000),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return {
+      provider: label,
+      authorizeUrl,
+      callbackUrl,
+    };
+  });
+
+const TestPlatformInput = z.object({
+  platform: z.enum(["x", "linkedin", "threads"]),
+});
+
+export const testPlatformConnectionFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(TestPlatformInput)
+  .handler(async ({ data, context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const row = await db.query.platformAdapters.findFirst({
+      where: and(
+        eq(schema.platformAdapters.userId, userId),
+        eq(schema.platformAdapters.platform, data.platform),
+      ),
+    });
+
+    const label =
+      data.platform === "x"
+        ? "X"
+        : data.platform === "linkedin"
+          ? "LinkedIn"
+          : "Threads";
+
+    if (!row?.credentialsEncrypted) {
+      throw new Error(`尚未配置 ${label} 授权凭据，请先点击「连接 ${label} 账号」完成授权`);
+    }
+
+    const decrypted = await decryptSecret(row.credentialsEncrypted, env.TOKEN_ENCRYPTION_KEY);
+
+    if (data.platform === "x") {
+      const oauth2X = parseStoredOAuth2Credentials("x", decrypted);
+      if (!oauth2X) {
+        const parsedLegacy = parseStoredXCredentials(decrypted);
+        if (!parsedLegacy) throw new Error("存储的 X 凭据无法解析，请重新连接");
+        const verified = await verifyXCredentials(parsedLegacy);
+        await db
+          .update(schema.platformAdapters)
+          .set({
+            enabled: true,
+            handle: verified.handle,
+            lastError: null,
+            updatedAt: new Date(),
+          })
+          .where(eq(schema.platformAdapters.id, row.id));
+        return verified;
+      }
+    }
+
+    let parsed = parseStoredOAuth2Credentials(data.platform, decrypted);
+    if (!parsed) {
+      throw new Error(`存储的 ${label} 凭据无法解析，请重新连接`);
+    }
+
+    let reEncrypted: string | undefined;
+    if (parsed.kind === "oauth2") {
+      const { creds: refreshedCreds, refreshed } = await refreshOAuth2IfNeeded(parsed);
+      parsed = refreshedCreds;
+      if (refreshed) {
+        reEncrypted = await encryptSecret(
+          JSON.stringify(refreshedCreds),
+          env.TOKEN_ENCRYPTION_KEY,
+        );
+      }
+    }
+
+    const verified = await verifyOAuth2Connection(data.platform, parsed);
+
+    // Backfill externalUserId into stored OAuth2 JSON if missing (e.g. manual Bearer token)
+    if (parsed.kind === "oauth2" && !parsed.externalUserId) {
+      reEncrypted = await encryptSecret(
+        JSON.stringify({ ...parsed, externalUserId: verified.userId, handle: verified.handle }),
         env.TOKEN_ENCRYPTION_KEY,
       );
     }
 
     await db
       .update(schema.platformAdapters)
-      .set(patch)
-      .where(eq(schema.platformAdapters.id, data.adapterId));
+      .set({
+        enabled: true,
+        handle: verified.handle,
+        ...(reEncrypted ? { credentialsEncrypted: reEncrypted } : {}),
+        lastError: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(schema.platformAdapters.id, row.id));
 
-    return { ok: true };
+    return verified;
   });
 
 const SaveAiSettingsInput = z.object({
@@ -773,15 +1456,25 @@ const SaveAiSettingsInput = z.object({
   minAutoApproveScore: z.number().int().min(0).max(100),
   systemPrompt: z.string().trim().min(4),
   apiKey: z.string().trim().optional(),
+  clearApiKey: z.boolean().optional(),
   xDailyQuota: z.number().int().min(1).max(500).optional(),
+  uiLang: z.enum(["zh", "en"]).optional(),
+  isPaused: z.boolean().optional(),
+  postIntervalMin: z.number().int().min(1).max(1440).optional(),
+  postIntervalMax: z.number().int().min(1).max(1440).optional(),
+  cronSchedule: z.string().trim().min(3).max(64).optional(),
+  crosspostRule: z.string().trim().min(1).max(120).optional(),
+  customRssUrls: z.string().max(4000).optional(),
 });
 
 export const saveAiSettingsFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(SaveAiSettingsInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
     const db = getDb();
-    await ensureSeedConfiguration(db, env);
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
 
     const patch: Partial<typeof schema.aiSettings.$inferInsert> = {
       baseUrl: data.baseUrl,
@@ -791,7 +1484,22 @@ export const saveAiSettingsFn = createServerFn({ method: "POST" })
       updatedAt: new Date(),
     };
 
-    if (data.apiKey && data.apiKey.length > 0) {
+    if (data.uiLang !== undefined) patch.uiLang = data.uiLang;
+    if (data.isPaused !== undefined) patch.isPaused = data.isPaused;
+    if (data.postIntervalMin !== undefined) patch.postIntervalMin = data.postIntervalMin;
+    if (data.postIntervalMax !== undefined) {
+      patch.postIntervalMax = Math.max(
+        data.postIntervalMin ?? 1,
+        data.postIntervalMax,
+      );
+    }
+    if (data.cronSchedule !== undefined) patch.cronSchedule = data.cronSchedule;
+    if (data.crosspostRule !== undefined) patch.crosspostRule = data.crosspostRule;
+    if (data.customRssUrls !== undefined) patch.customRssUrls = data.customRssUrls.trim();
+
+    if (data.clearApiKey) {
+      patch.apiKeyEncrypted = null;
+    } else if (data.apiKey && data.apiKey.length > 0) {
       patch.apiKeyEncrypted = await encryptSecret(
         data.apiKey,
         env.TOKEN_ENCRYPTION_KEY,
@@ -801,14 +1509,49 @@ export const saveAiSettingsFn = createServerFn({ method: "POST" })
     await db
       .update(schema.aiSettings)
       .set(patch)
-      .where(eq(schema.aiSettings.id, "default"));
+      .where(eq(schema.aiSettings.userId, userId));
 
     if (data.xDailyQuota !== undefined) {
       await db
         .update(schema.platformAdapters)
         .set({ dailyQuotaLimit: data.xDailyQuota, updatedAt: new Date() })
-        .where(eq(schema.platformAdapters.platform, "x"));
+        .where(
+          and(
+            eq(schema.platformAdapters.userId, userId),
+            eq(schema.platformAdapters.platform, "x"),
+          ),
+        );
     }
+
+    return { ok: true };
+  });
+
+const SaveQuickPreferenceInput = z.object({
+  uiLang: z.enum(["zh", "en"]).optional(),
+  isPaused: z.boolean().optional(),
+  crosspostRule: z.string().trim().min(1).max(120).optional(),
+});
+
+export const saveQuickPreferenceFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(SaveQuickPreferenceInput)
+  .handler(async ({ data, context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    await ensureUserConfiguration(db, env, userId, userEmail);
+
+    const patch: Partial<typeof schema.aiSettings.$inferInsert> = {
+      updatedAt: new Date(),
+    };
+    if (data.uiLang !== undefined) patch.uiLang = data.uiLang;
+    if (data.isPaused !== undefined) patch.isPaused = data.isPaused;
+    if (data.crosspostRule !== undefined) patch.crosspostRule = data.crosspostRule;
+
+    await db
+      .update(schema.aiSettings)
+      .set(patch)
+      .where(eq(schema.aiSettings.userId, userId));
 
     return { ok: true };
   });
@@ -821,13 +1564,16 @@ const FetchAiModelsInput = z.object({
 export const fetchAiModelsFn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(FetchAiModelsInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const userId = context.session.user.id;
+    const userEmail = context.session.user.email;
+    const isOwner = isPrimaryOwnerEmail(userEmail, env.ADMIN_EMAIL);
     let apiKey = data.apiKey?.trim();
 
     if (!apiKey) {
       const db = getDb();
       const aiRow = await db.query.aiSettings.findFirst({
-        where: eq(schema.aiSettings.id, "default"),
+        where: eq(schema.aiSettings.userId, userId),
       });
       if (aiRow?.apiKeyEncrypted && env.TOKEN_ENCRYPTION_KEY) {
         try {
@@ -836,7 +1582,7 @@ export const fetchAiModelsFn = createServerFn({ method: "POST" })
           // ignore
         }
       }
-      if (!apiKey) {
+      if (!apiKey && isOwner) {
         apiKey = env.AI_API_KEY?.trim();
       }
     }
@@ -896,9 +1642,10 @@ const UploadMediaInput = z.object({
 export const uploadMediaToR2Fn = createServerFn({ method: "POST" })
   .middleware([adminAuthMiddleware])
   .validator(UploadMediaInput)
-  .handler(async ({ data }) => {
+  .handler(async ({ data, context }) => {
+    const userId = context.session.user.id;
     const safeName = data.fileName.replace(/[^a-zA-Z0-9._-]/g, "_");
-    const objectKey = `posts/${data.postId}/${Date.now()}-${safeName}`;
+    const objectKey = `users/${userId}/posts/${data.postId}/${Date.now()}-${safeName}`;
     const binary = Uint8Array.from(atob(data.base64Data), (c) => c.charCodeAt(0));
 
     await env.MEDIA_BUCKET.put(objectKey, binary, {
@@ -908,7 +1655,10 @@ export const uploadMediaToR2Fn = createServerFn({ method: "POST" })
     if (data.postId !== "draft") {
       const db = getDb();
       const post = await db.query.posts.findFirst({
-        where: eq(schema.posts.id, data.postId),
+        where: and(
+          eq(schema.posts.id, data.postId),
+          eq(schema.posts.userId, userId),
+        ),
       });
       if (post) {
         const existingKeys: string[] = JSON.parse(post.mediaKeysJson || "[]");
@@ -919,9 +1669,100 @@ export const uploadMediaToR2Fn = createServerFn({ method: "POST" })
             mediaKeysJson: JSON.stringify(existingKeys),
             updatedAt: new Date(),
           })
-          .where(eq(schema.posts.id, data.postId));
+          .where(and(eq(schema.posts.id, data.postId), eq(schema.posts.userId, userId)));
       }
     }
 
     return { objectKey };
+  });
+
+const UpdateAccountProfileInput = z.object({
+  name: z.string().trim().min(1, "请输入账户显示名称").max(40),
+  newPassword: z.string().optional(),
+});
+
+export const updateAccountProfileFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(UpdateAccountProfileInput)
+  .handler(async ({ data, context }) => {
+    const db = getDb();
+    const userId = context.session.user.id;
+    const now = new Date();
+
+    await db
+      .update(schema.user)
+      .set({
+        name: data.name,
+        updatedAt: now,
+      })
+      .where(eq(schema.user.id, userId));
+
+    const trimmedPwd = data.newPassword?.trim() ?? "";
+    if (trimmedPwd.length > 0) {
+      if (trimmedPwd.length < 6) {
+        throw new Error("新密码长度至少需要 6 位");
+      }
+      const passwordHash = await hashPassword(trimmedPwd);
+      await db
+        .update(schema.account)
+        .set({
+          password: passwordHash,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(schema.account.userId, userId),
+            eq(schema.account.providerId, "credential"),
+          ),
+        );
+    }
+
+    return { ok: true, name: data.name };
+  });
+
+const ManageAuthorizedUserInput = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("upsert"),
+    name: z.string().trim().min(1).max(40),
+    email: z.string().trim().email("请输入合法的授权登录邮箱"),
+    password: z.string().min(6, "登录密码至少 6 位"),
+  }),
+  z.object({
+    action: z.literal("delete"),
+    targetUserId: z.string().min(1),
+  }),
+]);
+
+export const manageAuthorizedUserFn = createServerFn({ method: "POST" })
+  .middleware([adminAuthMiddleware])
+  .validator(ManageAuthorizedUserInput)
+  .handler(async ({ data, context }) => {
+    if (!isPrimaryOwnerEmail(context.session.user.email, env.ADMIN_EMAIL)) {
+      throw new Error("仅主管理员账号可添加或移除其他授权成员");
+    }
+
+    const db = getDb();
+    if (data.action === "upsert") {
+      const created = await provisionAuthorizedAccount(db, {
+        email: data.email,
+        name: data.name,
+        password: data.password,
+      });
+      await ensureUserConfiguration(db, env, created.id, created.email);
+      return { ok: true, userId: created.id, email: created.email };
+    }
+
+    if (data.targetUserId === context.session.user.id) {
+      throw new Error("不能移除当前登录的主管理员账号");
+    }
+
+    const target = await db.query.user.findFirst({
+      where: eq(schema.user.id, data.targetUserId),
+    });
+    if (target && isPrimaryOwnerEmail(target.email, env.ADMIN_EMAIL)) {
+      throw new Error("不能移除 .dev.vars 中配置的主管理员账号");
+    }
+
+    await db.delete(schema.user).where(eq(schema.user.id, data.targetUserId));
+    return { ok: true };
   });

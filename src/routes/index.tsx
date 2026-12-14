@@ -9,12 +9,17 @@ import {
   discardPostFn,
   fetchAiModelsFn,
   getConsoleSnapshotFn,
+  manageAuthorizedUserFn,
   publishSingleTaskFn,
   resolveUnknownTaskFn,
   runScrapeNowFn,
   saveAiSettingsFn,
   saveComposerPostFn,
+  saveQuickPreferenceFn,
+  startSocialOAuthConnectFn,
+  testPlatformConnectionFn,
   triggerScheduledRunFn,
+  updateAccountProfileFn,
   updateAdapterFn,
   uploadMediaToR2Fn,
 } from "@/server/console.functions";
@@ -89,8 +94,8 @@ export function OmniChannelConsolePage(): React.JSX.Element {
   const [activePlatformFilter, setActivePlatformFilter] = React.useState<PlatformId | "all">("all");
   const [sidebarTab, setSidebarTab] = React.useState<"x" | "linkedin" | "threads" | "global">("x");
 
-  // Global Language Toggle state (cn / en)
-  const [lang, setLang] = React.useState<UiLang>("zh");
+  // Global Language Toggle state (persisted per account in D1)
+  const [lang, setLang] = React.useState<UiLang>(initialData.aiSettings.uiLang ?? "zh");
   const t = translations[lang];
 
   // Subtle status toast in topbar (replaces intrusive window.alert)
@@ -105,8 +110,8 @@ export function OmniChannelConsolePage(): React.JSX.Element {
     return () => window.clearTimeout(timer);
   }, [toastMsg]);
 
-  // Worker global pause state
-  const [isPaused, setIsPaused] = React.useState(false);
+  // Worker per-account pause state (persisted in D1)
+  const [isPaused, setIsPaused] = React.useState(Boolean(initialData.aiSettings.isPaused));
   const [isBusy, setIsBusy] = React.useState(false);
 
   // Selected card in X Post Queue
@@ -155,24 +160,46 @@ export function OmniChannelConsolePage(): React.JSX.Element {
   const [xOauthApiSecret, setXOauthApiSecret] = React.useState("");
   const [xOauthAccessToken, setXOauthAccessToken] = React.useState("");
   const [xOauthAccessSecret, setXOauthAccessSecret] = React.useState("");
+  const [oauth2ClientId, setOauth2ClientId] = React.useState("");
+  const [oauth2ClientSecret, setOauth2ClientSecret] = React.useState("");
+  const [oauth2ManualToken, setOauth2ManualToken] = React.useState("");
+  const [oauth2ExternalUserId, setOauth2ExternalUserId] = React.useState("");
   const [adapterEnabledInput, setAdapterEnabledInput] = React.useState(true);
   const [adapterQuotaInput, setAdapterQuotaInput] = React.useState(24);
-  const [customRssUrl, setCustomRssUrl] = React.useState("");
+  const [customRssUrl, setCustomRssUrl] = React.useState(
+    initialData.aiSettings.customRssUrls ?? "",
+  );
 
-  // Left Sidebar Settings State
+  // Account Vault & Authorized Sub-Accounts Modal state
+  const [isAccountModalOpen, setIsAccountModalOpen] = React.useState(false);
+  const [profileNameInput, setProfileNameInput] = React.useState(initialData.currentUser.name);
+  const [profileNewPassword, setProfileNewPassword] = React.useState("");
+  const [subUserNameInput, setSubUserNameInput] = React.useState("");
+  const [subUserEmailInput, setSubUserEmailInput] = React.useState("");
+  const [subUserPasswordInput, setSubUserPasswordInput] = React.useState("");
+
+  // Left Sidebar Settings State (persisted per account in D1)
   const xAdapter = data.adapters.find((a) => a.platform === "x");
   const linkedinAdapter = data.adapters.find((a) => a.platform === "linkedin");
   const threadsAdapter = data.adapters.find((a) => a.platform === "threads");
   const blueskyAdapter = data.adapters.find((a) => a.platform === "bluesky");
 
-  const [xIntervalMin, setXIntervalMin] = React.useState(15);
-  const [xIntervalMax, setXIntervalMax] = React.useState(30);
+  const [xIntervalMin, setXIntervalMin] = React.useState(
+    initialData.aiSettings.postIntervalMin ?? 15,
+  );
+  const [xIntervalMax, setXIntervalMax] = React.useState(
+    initialData.aiSettings.postIntervalMax ?? 30,
+  );
   const [xPostsPerDay, setXPostsPerDay] = React.useState(xAdapter?.dailyQuotaLimit ?? 24);
   const [minScoreThreshold, setMinScoreThreshold] = React.useState(
     data.aiSettings.minAutoApproveScore,
   );
-  const [cronSchedule, setCronSchedule] = React.useState("0 */2 * * *");
-  const [crosspostRule, setCrosspostRule] = React.useState("≥88分自动改写派生至 LinkedIn");
+  const [cronSchedule, setCronSchedule] = React.useState(
+    initialData.aiSettings.cronSchedule || "0 */2 * * *",
+  );
+  const [crosspostRule, setCrosspostRule] = React.useState(
+    initialData.aiSettings.crosspostRule || "≥88分自动改写派生至 LinkedIn",
+  );
 
   // Global Custom AI Settings State
   const [aiBaseUrl, setAiBaseUrl] = React.useState(data.aiSettings.baseUrl);
@@ -190,6 +217,8 @@ export function OmniChannelConsolePage(): React.JSX.Element {
       if (e.key === "Escape") {
         if (editingAdapterPlatform) {
           setEditingAdapterPlatform(null);
+        } else if (isAccountModalOpen) {
+          setIsAccountModalOpen(false);
         } else if (isDrawerOpen) {
           setIsDrawerOpen(false);
         }
@@ -197,12 +226,56 @@ export function OmniChannelConsolePage(): React.JSX.Element {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isDrawerOpen, editingAdapterPlatform]);
+  }, [isDrawerOpen, editingAdapterPlatform, isAccountModalOpen]);
 
   const refreshSnapshot = async () => {
     const fresh = await getConsoleSnapshotFn();
     setData(fresh);
   };
+
+  const [showXManualTokens, setShowXManualTokens] = React.useState(false);
+  const [xGeneratedAuthUrl, setXGeneratedAuthUrl] = React.useState<string | null>(null);
+
+  // Handle OAuth 1.0a (X) & OAuth 2.0 (LinkedIn / Threads) callback query params
+  React.useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const xStatus = params.get("x_oauth");
+    const socialStatus = params.get("social_oauth");
+    if (!xStatus && !socialStatus) return;
+
+    if (xStatus === "connected") {
+      const handle = params.get("handle") ?? "@x";
+      notify(`✓ 已成功授权连接 X 账号 ${handle}（永久 Access Token 已 AES-256-GCM 加密入库）`);
+      void refreshSnapshot();
+    } else if (xStatus === "cancelled") {
+      notify("已取消 X 官方网页授权");
+    } else if (xStatus === "error") {
+      const msg = params.get("msg") ?? "未知错误";
+      setActiveView("adapters");
+      notify(`X 授权未完成: ${msg}`);
+    }
+
+    if (socialStatus) {
+      const providerRaw = params.get("provider");
+      const label =
+        providerRaw === "x" ? "X" : providerRaw === "linkedin" ? "LinkedIn" : "Threads";
+      if (socialStatus === "connected") {
+        const handle = params.get("handle") ?? label;
+        notify(`✓ 已成功授权连接 ${label} 账号 ${handle}（OAuth 2.0 令牌已加密入库并启用自动续期）`);
+        void refreshSnapshot();
+      } else if (socialStatus === "cancelled") {
+        notify(`已取消 ${label} 官方网页授权`);
+      } else if (socialStatus === "error") {
+        const msg = params.get("msg") ?? "未知错误";
+        setActiveView("adapters");
+        notify(`${label} 授权未完成: ${msg}`);
+      }
+    }
+
+    const cleanUrl = window.location.pathname;
+    window.history.replaceState({}, "", cleanUrl);
+  }, []);
 
   const openComposerForPost = (post?: PostItem, focusPlatform?: PlatformId) => {
     if (post) {
@@ -407,13 +480,152 @@ export function OmniChannelConsolePage(): React.JSX.Element {
             "You are an expert bilingual tech social media editor generating platform-native posts.",
           apiKey: aiApiKeyInput.trim() ? aiApiKeyInput.trim() : undefined,
           xDailyQuota: xPostsPerDay,
+          uiLang: lang,
+          isPaused,
+          postIntervalMin: xIntervalMin,
+          postIntervalMax: Math.max(xIntervalMin, xIntervalMax),
+          cronSchedule: cronSchedule.trim() || "0 */2 * * *",
+          crosspostRule,
+          customRssUrls: customRssUrl.trim(),
         },
       });
       setAiApiKeyInput("");
       await refreshSnapshot();
-      notify("配置已加密持久化至 Cloudflare D1");
+      notify(`✓ 已将配置与密钥加密保存至账号 ${data.currentUser.name}`);
     } catch (err) {
       notify(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleClearSavedAiKey = async () => {
+    setIsBusy(true);
+    try {
+      await saveAiSettingsFn({
+        data: {
+          baseUrl: aiBaseUrl.trim(),
+          model: aiModel.trim(),
+          minAutoApproveScore: minScoreThreshold,
+          systemPrompt:
+            aiSystemPrompt.trim() ||
+            "You are an expert bilingual tech social media editor generating platform-native posts.",
+          clearApiKey: true,
+        },
+      });
+      setAiApiKeyInput("");
+      await refreshSnapshot();
+      notify("已从当前账号保险箱移除数据库存储的 AI API Key");
+    } catch (err) {
+      notify(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleToggleLang = async () => {
+    const nextLang: UiLang = lang === "zh" ? "en" : "zh";
+    setLang(nextLang);
+    notify(nextLang === "zh" ? "已切换并保存中文界面偏好" : "Saved English interface preference");
+    try {
+      await saveQuickPreferenceFn({ data: { uiLang: nextLang } });
+    } catch {
+      // ignore background preference sync error
+    }
+  };
+
+  const handleTogglePaused = async () => {
+    const nextPaused = !isPaused;
+    setIsPaused(nextPaused);
+    notify(nextPaused ? t.globalPause : t.globalResume);
+    try {
+      await saveQuickPreferenceFn({ data: { isPaused: nextPaused } });
+    } catch {
+      // ignore background preference sync error
+    }
+  };
+
+  const handleDisconnectAdapter = async (platform: PlatformId) => {
+    const found = data.adapters.find((a) => a.platform === platform);
+    if (!found) return;
+    setIsBusy(true);
+    try {
+      await updateAdapterFn({
+        data: {
+          adapterId: found.id,
+          enabled: false,
+          handle: found.handle,
+          dailyQuotaLimit: found.dailyQuotaLimit,
+          clearCredentials: true,
+        },
+      });
+      await refreshSnapshot();
+      setEditingAdapterPlatform(null);
+      notify(`已清除当前账号的 ${found.displayName} 授权凭据`);
+    } catch (err) {
+      notify(`解绑失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleSaveAccountProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsBusy(true);
+    try {
+      await updateAccountProfileFn({
+        data: {
+          name: profileNameInput.trim(),
+          newPassword: profileNewPassword.trim() || undefined,
+        },
+      });
+      setProfileNewPassword("");
+      await refreshSnapshot();
+      notify("✓ 账号显示名称与登录凭据已保存");
+    } catch (err) {
+      notify(`账号保存失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleAddSubAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsBusy(true);
+    try {
+      const res = await manageAuthorizedUserFn({
+        data: {
+          action: "upsert",
+          name: subUserNameInput.trim(),
+          email: subUserEmailInput.trim(),
+          password: subUserPasswordInput,
+        },
+      });
+      setSubUserNameInput("");
+      setSubUserEmailInput("");
+      setSubUserPasswordInput("");
+      await refreshSnapshot();
+      notify(`✓ 已开通独立隔离账号 ${res.email ?? ""}（设置、OAuth 授权与 AI Key 完全独立）`);
+    } catch (err) {
+      notify(`操作失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleDeleteSubAccount = async (targetUserId: string, targetEmail: string) => {
+    setIsBusy(true);
+    try {
+      await manageAuthorizedUserFn({
+        data: {
+          action: "delete",
+          targetUserId,
+        },
+      });
+      await refreshSnapshot();
+      notify(`已移除子账号 ${targetEmail} 及其关联数据`);
+    } catch (err) {
+      notify(`移除失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setIsBusy(false);
     }
@@ -543,6 +755,82 @@ export function OmniChannelConsolePage(): React.JSX.Element {
     setXOauthApiSecret("");
     setXOauthAccessToken("");
     setXOauthAccessSecret("");
+    setOauth2ClientId("");
+    setOauth2ClientSecret("");
+    setOauth2ManualToken("");
+    setOauth2ExternalUserId("");
+    setShowXManualTokens(false);
+    setXGeneratedAuthUrl(null);
+  };
+
+  const handleStartSocialOAuthRedirect = async (
+    provider: "x" | "linkedin" | "threads",
+    openExternalCopyOnly = false,
+  ) => {
+    const label =
+      provider === "x" ? "X" : provider === "linkedin" ? "LinkedIn" : "Threads";
+    const found = data.adapters.find((a) => a.platform === provider);
+    const hasTypedClient =
+      provider === "x"
+        ? Boolean(oauth2ClientId.trim())
+        : Boolean(oauth2ClientId.trim() && oauth2ClientSecret.trim());
+    if (!hasTypedClient && !found?.hasConsumerKeys) {
+      notify(
+        provider === "x"
+          ? "请先输入 X OAuth 2.0 Client ID（在 X Developer Portal → Keys and Tokens 获取）"
+          : provider === "linkedin"
+            ? "请先输入 LinkedIn Client ID 与 Client Secret"
+            : "请先输入 Threads App ID 与 Threads App Secret",
+      );
+      return;
+    }
+
+    setIsBusy(true);
+    try {
+      const res = await startSocialOAuthConnectFn({
+        data: {
+          provider,
+          clientId: oauth2ClientId.trim() || undefined,
+          clientSecret: oauth2ClientSecret.trim() || undefined,
+          handle: editingAdapterPlatform === provider ? adapterHandleInput.trim() || undefined : undefined,
+          dailyQuotaLimit: editingAdapterPlatform === provider ? adapterQuotaInput : undefined,
+        },
+      });
+      await refreshSnapshot();
+      setXGeneratedAuthUrl(res.authorizeUrl);
+
+      if (openExternalCopyOnly) {
+        try {
+          await navigator.clipboard.writeText(res.authorizeUrl);
+          notify(`已复制 ${label} 真实授权链接，可粘贴至浏览器打开完成授权`);
+        } catch {
+          notify(`已生成 ${label} 真实授权链接，请点击下方链接打开`);
+        }
+        return;
+      }
+
+      notify(`正在跳转至 ${label} 官方授权页面 (${new URL(res.authorizeUrl).host})...`);
+      window.location.assign(res.authorizeUrl);
+    } catch (err) {
+      notify(`发起 ${label} 授权失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleTestPlatformConnection = async (platform: "x" | "linkedin" | "threads") => {
+    const label =
+      platform === "x" ? "X" : platform === "linkedin" ? "LinkedIn" : "Threads";
+    setIsBusy(true);
+    try {
+      const res = await testPlatformConnectionFn({ data: { platform } });
+      await refreshSnapshot();
+      notify(`✓ ${label} 账号连通正常：已绑定 ${res.handle}${res.userId ? ` (ID: ${res.userId})` : ""}`);
+    } catch (err) {
+      notify(`${label} 连通测试失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const handleSaveAdapterModal = async (e: React.FormEvent) => {
@@ -551,21 +839,45 @@ export function OmniChannelConsolePage(): React.JSX.Element {
     const found = data.adapters.find((a) => a.platform === editingAdapterPlatform);
     if (!found) return;
 
-    const hasAnyOauth1 =
-      xOauthApiKey.trim() ||
-      xOauthApiSecret.trim() ||
-      xOauthAccessToken.trim() ||
-      xOauthAccessSecret.trim();
+    const hasConsumerPair = Boolean(xOauthApiKey.trim() && xOauthApiSecret.trim());
+    const hasAccessPair = Boolean(xOauthAccessToken.trim() && xOauthAccessSecret.trim());
+    const hasPartialX =
+      Boolean(
+        xOauthApiKey.trim() ||
+          xOauthApiSecret.trim() ||
+          xOauthAccessToken.trim() ||
+          xOauthAccessSecret.trim(),
+      ) &&
+      !(
+        (hasConsumerPair && !xOauthAccessToken.trim() && !xOauthAccessSecret.trim()) ||
+        (hasConsumerPair && hasAccessPair)
+      );
 
-    if (
-      editingAdapterPlatform === "x" &&
-      hasAnyOauth1 &&
-      (!xOauthApiKey.trim() ||
-        !xOauthApiSecret.trim() ||
-        !xOauthAccessToken.trim() ||
-        !xOauthAccessSecret.trim())
-    ) {
-      notify("X OAuth 1.0a 需要完整填写 4 项密钥（留空则仅更新配额与 Handle）");
+    if (editingAdapterPlatform === "x" && hasPartialX) {
+      notify("请至少完整填写 Consumer Key + Secret（2项），或完整填写四件套（4项）");
+      return;
+    }
+
+    const isOAuth2Social =
+      editingAdapterPlatform === "x" ||
+      editingAdapterPlatform === "linkedin" ||
+      editingAdapterPlatform === "threads";
+    const hasOAuth2ClientPair =
+      editingAdapterPlatform === "x"
+        ? Boolean(oauth2ClientId.trim())
+        : Boolean(oauth2ClientId.trim() && oauth2ClientSecret.trim());
+    const hasOAuth2ManualToken = Boolean(oauth2ManualToken.trim());
+    const hasPartialOAuth2Client =
+      editingAdapterPlatform === "x"
+        ? Boolean(oauth2ClientSecret.trim() && !oauth2ClientId.trim())
+        : Boolean(oauth2ClientId.trim() || oauth2ClientSecret.trim()) && !hasOAuth2ClientPair;
+
+    if (isOAuth2Social && hasPartialOAuth2Client && !hasOAuth2ManualToken) {
+      notify(
+        editingAdapterPlatform === "x"
+          ? "请先填写 X OAuth 2.0 Client ID"
+          : "请同时完整填写 Client ID 与 Client Secret（两项）",
+      );
       return;
     }
 
@@ -578,7 +890,7 @@ export function OmniChannelConsolePage(): React.JSX.Element {
           handle: adapterHandleInput.trim(),
           dailyQuotaLimit: adapterQuotaInput,
           oauth1a:
-            editingAdapterPlatform === "x" && hasAnyOauth1
+            editingAdapterPlatform === "x" && hasConsumerPair && hasAccessPair
               ? {
                   apiKey: xOauthApiKey.trim(),
                   apiSecret: xOauthApiSecret.trim(),
@@ -586,13 +898,29 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                   accessTokenSecret: xOauthAccessSecret.trim(),
                 }
               : undefined,
+          oauth2:
+            isOAuth2Social && (hasOAuth2ClientPair || hasOAuth2ManualToken)
+              ? {
+                  provider: editingAdapterPlatform,
+                  clientId: oauth2ClientId.trim() || undefined,
+                  clientSecret: oauth2ClientSecret.trim() || undefined,
+                  accessToken: oauth2ManualToken.trim() || undefined,
+                  externalUserId: oauth2ExternalUserId.trim() || undefined,
+                }
+              : undefined,
           apiToken:
-            editingAdapterPlatform !== "x" ? adapterTokenInput.trim() || undefined : undefined,
+            editingAdapterPlatform === "bluesky"
+              ? adapterTokenInput.trim() || undefined
+              : undefined,
         },
       });
       await refreshSnapshot();
       setEditingAdapterPlatform(null);
-      notify(`${found.displayName} 凭据已通过 AES-256-GCM 加密持久化`);
+      notify(
+        isOAuth2Social && hasOAuth2ClientPair && !hasOAuth2ManualToken
+          ? "OAuth 2.0 应用密钥已加密保存，点击「一键跳转官方网页授权」即可跳转真实授权页"
+          : `${found.displayName} 凭据已通过 AES-256-GCM 加密持久化`,
+      );
     } catch (err) {
       notify(`更新适配器失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -670,6 +998,18 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                 {toastMsg}
               </span>
             )}
+            <button
+              type="button"
+              className="channel-pill active"
+              onClick={() => {
+                setProfileNameInput(data.currentUser.name);
+                setIsAccountModalOpen(true);
+              }}
+              title="查看当前账号保存的设置、授权信息与 AI Key 保险箱"
+            >
+              <span className="dot-live" />
+              <span>👤 {data.currentUser.name}</span>
+            </button>
             <button
               type="button"
               className="btn-top-ghost"
@@ -752,11 +1092,7 @@ export function OmniChannelConsolePage(): React.JSX.Element {
             <button
               type="button"
               className="btn-lang-toggle"
-              onClick={() => {
-                const nextLang: UiLang = lang === "zh" ? "en" : "zh";
-                setLang(nextLang);
-                notify(nextLang === "zh" ? "已切换至中文界面" : "Switched to English interface");
-              }}
+              onClick={handleToggleLang}
               title="切换全局中英文语言 / Toggle Language"
             >
               🌐 {lang === "zh" ? "CN / EN" : "EN / 中文"}
@@ -779,11 +1115,20 @@ export function OmniChannelConsolePage(): React.JSX.Element {
             </span>
             <button
               type="button"
-              className={`btn-top-ghost ${isPaused ? "paused" : ""}`}
+              className="channel-pill active"
               onClick={() => {
-                setIsPaused((p) => !p);
-                notify(!isPaused ? t.globalPause : t.globalResume);
+                setProfileNameInput(data.currentUser.name);
+                setIsAccountModalOpen(true);
               }}
+              title="当前登录账号 · 点击管理个人设置、授权凭据与 AI Key 保险箱"
+            >
+              <span className="dot-live" />
+              <span>👤 {data.currentUser.name}</span>
+            </button>
+            <button
+              type="button"
+              className={`btn-top-ghost ${isPaused ? "paused" : ""}`}
+              onClick={handleTogglePaused}
             >
               {isPaused ? t.globalResume : t.globalPause}
             </button>
@@ -854,6 +1199,65 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                   >
                     ● {isPaused ? "PAUSED" : "RUNNING"}
                   </span>
+                </div>
+
+                {/* Quick X Account Connection Strip */}
+                <div
+                  className="item-card"
+                  style={{
+                    background: "var(--bg-input)",
+                    padding: "8px 10px",
+                    gap: "6px",
+                    borderColor:
+                      xAdapter?.credentialStatus === "connected"
+                        ? "rgba(34, 197, 94, 0.35)"
+                        : "var(--accent-blue-border)",
+                  }}
+                >
+                  <div className="card-meta">
+                    <span
+                      style={{
+                        fontSize: "11px",
+                        fontWeight: 600,
+                        color:
+                          xAdapter?.credentialStatus === "connected"
+                            ? "var(--accent-green)"
+                            : xAdapter?.credentialStatus === "consumer_only"
+                              ? "var(--accent-amber)"
+                              : "var(--fg-secondary)",
+                      }}
+                    >
+                      {xAdapter?.credentialStatus === "connected"
+                        ? `● 已连接 ${xAdapter.handle}`
+                        : xAdapter?.credentialStatus === "consumer_only"
+                          ? "◐ Client ID 已就绪 · 待授权"
+                          : "○ 未连接真实 X 账号 (沙盒模式)"}
+                    </span>
+                    <div style={{ display: "flex", gap: "4px" }}>
+                      {xAdapter?.credentialStatus === "consumer_only" && (
+                        <button
+                          type="button"
+                          className="mini-btn primary"
+                          disabled={isBusy}
+                          onClick={() => handleStartSocialOAuthRedirect("x", false)}
+                        >
+                          ↗ 跳转授权
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`mini-btn ${xAdapter?.credentialStatus === "consumer_only" ? "" : "primary"}`}
+                        disabled={isBusy}
+                        onClick={() => openAdapterConfigModal("x")}
+                      >
+                        {xAdapter?.credentialStatus === "connected"
+                          ? "管理授权"
+                          : xAdapter?.credentialStatus === "consumer_only"
+                            ? "密钥"
+                            : "连接 X 账号"}
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="field">
@@ -1058,99 +1462,166 @@ export function OmniChannelConsolePage(): React.JSX.Element {
               </div>
             )}
 
-            {(sidebarTab === "linkedin" || sidebarTab === "threads") && (
-              <div className="settings-group">
-                <div className="section-heading">
-                  <span>
-                    {sidebarTab === "linkedin" ? "LINKEDIN SETTINGS" : "THREADS / BLOG SETTINGS"}
-                  </span>
-                  <span style={{ color: "var(--accent-blue-bright)", fontSize: "10px" }}>
-                    ● {sidebarTab === "linkedin" ? "SYNC READY" : "MIRROR ON"}
-                  </span>
-                </div>
-
-                <div className="field">
-                  <div className="field-label">
-                    <span>绑定账号标识</span>
-                  </div>
-                  <div className="input-box">
+            {(sidebarTab === "linkedin" || sidebarTab === "threads") && (() => {
+              const activeSocialAdapter =
+                sidebarTab === "linkedin" ? linkedinAdapter : threadsAdapter;
+              const activeLabel = sidebarTab === "linkedin" ? "LinkedIn" : "Threads";
+              return (
+                <div className="settings-group">
+                  <div className="section-heading">
                     <span>
-                      {sidebarTab === "linkedin"
-                        ? linkedinAdapter?.handle || "Angus Dev"
-                        : threadsAdapter?.handle || "@angus_threads"}
+                      {sidebarTab === "linkedin" ? "LINKEDIN SETTINGS" : "THREADS / BLOG SETTINGS"}
+                    </span>
+                    <span style={{ color: "var(--accent-blue-bright)", fontSize: "10px" }}>
+                      ● {sidebarTab === "linkedin" ? "SYNC READY" : "MIRROR ON"}
                     </span>
                   </div>
-                </div>
 
-                <div className="field">
-                  <div className="field-label">
-                    <span>每日配额上限</span>
-                  </div>
-                  <div className="input-box">
-                    <span>
-                      {sidebarTab === "linkedin"
-                        ? `${linkedinAdapter?.dailyQuotaLimit ?? 4} posts / day`
-                        : `${threadsAdapter?.dailyQuotaLimit ?? 6} posts / day`}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <div className="field-label">
-                    <span>单帖字符上限</span>
-                  </div>
-                  <div className="input-box">
-                    <span>{PLATFORM_LIMITS[sidebarTab]} chars</span>
-                  </div>
-                </div>
-
-                <div className="field">
-                  <div className="field-label">
-                    <span>错峰延迟策略</span>
-                  </div>
+                  {/* Quick Social Account Connection Strip (matches X) */}
                   <div
-                    className="input-box"
-                    style={{ fontSize: "var(--text-xs)", fontWeight: 500 }}
+                    className="item-card"
+                    style={{
+                      background: "var(--bg-input)",
+                      padding: "8px 10px",
+                      gap: "6px",
+                      borderColor:
+                        activeSocialAdapter?.credentialStatus === "connected"
+                          ? "rgba(34, 197, 94, 0.35)"
+                          : "var(--accent-blue-border)",
+                    }}
                   >
-                    <span>
-                      {sidebarTab === "linkedin"
-                        ? "X 首发后 +180m 职场深度长文"
-                        : "X 首发后 +15m 去标签口语化"}
-                    </span>
+                    <div className="card-meta">
+                      <span
+                        style={{
+                          fontSize: "11px",
+                          fontWeight: 600,
+                          color:
+                            activeSocialAdapter?.credentialStatus === "connected"
+                              ? "var(--accent-green)"
+                              : activeSocialAdapter?.credentialStatus === "consumer_only"
+                                ? "var(--accent-amber)"
+                                : "var(--fg-secondary)",
+                        }}
+                      >
+                        {activeSocialAdapter?.credentialStatus === "connected"
+                          ? `● 已连接 ${activeSocialAdapter.handle}`
+                          : activeSocialAdapter?.credentialStatus === "consumer_only"
+                            ? `◐ ${sidebarTab === "linkedin" ? "Client ID" : "App ID"} 已就绪 · 待授权`
+                            : "○ 未连接真实账号 (沙盒模式)"}
+                      </span>
+                      <div style={{ display: "flex", gap: "4px" }}>
+                        {activeSocialAdapter?.credentialStatus === "consumer_only" && (
+                          <button
+                            type="button"
+                            className="mini-btn primary"
+                            disabled={isBusy}
+                            onClick={() => handleStartSocialOAuthRedirect(sidebarTab, false)}
+                          >
+                            ↗ 跳转授权
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`mini-btn ${
+                            activeSocialAdapter?.credentialStatus === "connected" ||
+                            activeSocialAdapter?.credentialStatus === "consumer_only"
+                              ? ""
+                              : "primary"
+                          }`}
+                          onClick={() => openAdapterConfigModal(sidebarTab)}
+                        >
+                          {activeSocialAdapter?.credentialStatus === "connected"
+                            ? "管理"
+                            : activeSocialAdapter?.credentialStatus === "consumer_only"
+                              ? "密钥"
+                              : `连接 ${activeLabel}`}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label">
+                      <span>绑定账号标识</span>
+                    </div>
+                    <div className="input-box">
+                      <span>
+                        {sidebarTab === "linkedin"
+                          ? linkedinAdapter?.handle || "Angus Dev"
+                          : threadsAdapter?.handle || "@angus_threads"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label">
+                      <span>每日配额上限</span>
+                    </div>
+                    <div className="input-box">
+                      <span>
+                        {sidebarTab === "linkedin"
+                          ? `${linkedinAdapter?.dailyQuotaLimit ?? 4} posts / day`
+                          : `${threadsAdapter?.dailyQuotaLimit ?? 6} posts / day`}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label">
+                      <span>单帖字符上限</span>
+                    </div>
+                    <div className="input-box">
+                      <span>{PLATFORM_LIMITS[sidebarTab]} chars</span>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <div className="field-label">
+                      <span>错峰延迟策略</span>
+                    </div>
+                    <div
+                      className="input-box"
+                      style={{ fontSize: "var(--text-xs)", fontWeight: 500 }}
+                    >
+                      <span>
+                        {sidebarTab === "linkedin"
+                          ? "X 首发后 +180m 职场深度长文"
+                          : "X 首发后 +15m 去标签口语化"}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="btn-stack">
+                    <button
+                      type="button"
+                      className="leaf-btn primary"
+                      onClick={() => openAdapterConfigModal(sidebarTab)}
+                    >
+                      {activeSocialAdapter?.credentialStatus === "connected"
+                        ? `管理 / 重新连接 ${activeLabel}`
+                        : `↗ 连接 ${activeLabel} 账号 (官方网页授权)`}
+                    </button>
+                    <button
+                      type="button"
+                      className="leaf-btn"
+                      onClick={async () => {
+                        setIsBusy(true);
+                        try {
+                          await triggerScheduledRunFn();
+                          await refreshSnapshot();
+                          notify("已手动执行一次 Worker Cron 队列调度");
+                        } finally {
+                          setIsBusy(false);
+                        }
+                      }}
+                      disabled={isBusy}
+                    >
+                      立即执行队列调度
+                    </button>
                   </div>
                 </div>
-
-                <div className="btn-stack">
-                  <button
-                    type="button"
-                    className="leaf-btn primary"
-                    onClick={() => {
-                      setActiveView("adapters");
-                      openAdapterConfigModal(sidebarTab);
-                    }}
-                  >
-                    配置 {sidebarTab === "linkedin" ? "LinkedIn" : "Threads"} 授权凭据
-                  </button>
-                  <button
-                    type="button"
-                    className="leaf-btn"
-                    onClick={async () => {
-                      setIsBusy(true);
-                      try {
-                        await triggerScheduledRunFn();
-                        await refreshSnapshot();
-                        notify("已手动执行一次 Worker Cron 队列调度");
-                      } finally {
-                        setIsBusy(false);
-                      }
-                    }}
-                    disabled={isBusy}
-                  >
-                    立即执行队列调度
-                  </button>
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {sidebarTab === "global" && (
               <div className="settings-group">
@@ -1248,9 +1719,25 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                       style={{ fontSize: "var(--text-xs)" }}
                       value={aiApiKeyInput}
                       onChange={(e) => setAiApiKeyInput(e.target.value)}
-                      placeholder={t.aiApiKeyPlaceholder}
+                      placeholder={
+                        data.aiSettings.hasApiKey
+                          ? "已加密保存于当前账号（留空保持不变，输入可覆盖）"
+                          : t.aiApiKeyPlaceholder
+                      }
                     />
                   </div>
+                  {data.aiSettings.keySource === "d1_encrypted" && (
+                    <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "4px" }}>
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={isBusy}
+                        onClick={handleClearSavedAiKey}
+                      >
+                        清除数据库已存 API Key
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="field">
@@ -1886,7 +2373,7 @@ export function OmniChannelConsolePage(): React.JSX.Element {
 
           <div className="adapters-grid">
             {/* Adapter 1: X (V1 Core) */}
-            <div className="adapter-card active">
+            <div className={`adapter-card ${xAdapter?.hasCredentials ? "active" : ""}`}>
               <div className="card-meta">
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span className="p-glyph x">𝕏</span>
@@ -1894,12 +2381,25 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                     X / Twitter (V1 首发实现)
                   </strong>
                 </div>
-                <span className="leaf-badge posted">
-                  {xAdapter?.enabled !== false ? "CONNECTED" : "DISABLED"}
+                <span
+                  className={`leaf-badge ${
+                    xAdapter?.credentialStatus === "connected"
+                      ? "posted"
+                      : xAdapter?.credentialStatus === "consumer_only"
+                        ? "review"
+                        : "queued"
+                  }`}
+                >
+                  {xAdapter?.credentialStatus === "connected"
+                    ? "CONNECTED"
+                    : xAdapter?.credentialStatus === "consumer_only"
+                      ? "READY TO AUTH"
+                      : "SANDBOX"}
                 </span>
               </div>
               <p style={{ fontSize: "var(--text-xs)", color: "var(--fg-secondary)" }}>
-                官方 X API v2 + OAuth 1.0a 静态四件套签名（永不过期、零掉线率）。支持文字推文与 R2 多图上传。
+                官方 X API v2 + OAuth 2.0 PKCE 一键网页跳转授权（真实地址{" "}
+                <code>https://x.com/i/oauth2/authorize</code>，支持 <code>offline.access</code> 自动续期）。
               </p>
               <div
                 className="item-card"
@@ -1915,37 +2415,86 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                     {xAdapter?.handle || "@angus_ai"}
                   </strong>
                 </div>
-                <div>校验规则: 280 chars (中文聚焦 AI / 金融 / 独立开发) · 最多 4 图</div>
+                <div>官方授权端点: https://x.com/i/oauth2/authorize</div>
                 <div>
-                  Token 状态:{" "}
-                  {xAdapter?.hasCredentials
-                    ? "OAuth 1.0a 四件套已 AES-256-GCM 加密绑定 (永不过期)"
-                    : "本地沙盒模拟模式 (点击下方「配置 OAuth 1.0a」填入四件套)"}
+                  授权状态:{" "}
+                  <span
+                    style={{
+                      color:
+                        xAdapter?.credentialStatus === "connected"
+                          ? "var(--accent-green)"
+                          : xAdapter?.credentialStatus === "consumer_only"
+                            ? "var(--accent-amber)"
+                            : "var(--fg-secondary)",
+                    }}
+                  >
+                    {xAdapter?.credentialStatus === "connected"
+                      ? "✓ OAuth 2.0 PKCE 令牌已 AES-256-GCM 加密绑定（自动续期）"
+                      : xAdapter?.credentialStatus === "consumer_only"
+                        ? "OAuth 2.0 Client ID 已就绪 · 点击下方一键跳转 X 真实授权页"
+                        : "本地沙盒模拟模式 · 点击下方「连接 X 账号」跳转真实 X 授权"}
+                  </span>
                 </div>
+                {xAdapter?.lastError && (
+                  <div style={{ color: "var(--accent-amber)", marginTop: "2px" }}>
+                    最近提示: {xAdapter.lastError}
+                  </div>
+                )}
               </div>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button
-                  type="button"
-                  className="leaf-btn"
-                  style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
-                  disabled={isBusy}
-                  onClick={async () => {
-                    if (xQueued[0]) {
-                      await handlePublishTaskNow(xQueued[0].id);
-                    } else {
-                      notify("待发队列暂无 X 任务，请先新建一条内容");
-                    }
-                  }}
-                >
-                  测试发推
-                </button>
+                {xAdapter?.credentialStatus === "connected" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => handleTestPlatformConnection("x")}
+                  >
+                    测试连通性
+                  </button>
+                ) : xAdapter?.credentialStatus === "consumer_only" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 0.9, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => openAdapterConfigModal("x")}
+                  >
+                    修改密钥
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={async () => {
+                      if (xQueued[0]) {
+                        await handlePublishTaskNow(xQueued[0].id);
+                      } else {
+                        notify("待发队列暂无 X 任务，请先新建一条内容");
+                      }
+                    }}
+                  >
+                    沙盒试发
+                  </button>
+                )}
                 <button
                   type="button"
                   className="leaf-btn primary"
-                  style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
-                  onClick={() => openAdapterConfigModal("x")}
+                  style={{ flex: 1.3, height: "32px", fontSize: "var(--text-xs)" }}
+                  disabled={isBusy}
+                  onClick={() =>
+                    xAdapter?.credentialStatus === "consumer_only"
+                      ? handleStartSocialOAuthRedirect("x", false)
+                      : openAdapterConfigModal("x")
+                  }
                 >
-                  配置 OAuth 1.0a
+                  {xAdapter?.credentialStatus === "connected"
+                    ? "管理 / 重新连接 X"
+                    : xAdapter?.credentialStatus === "consumer_only"
+                      ? "↗ 立即跳转 X 官方授权"
+                      : "↗ 连接 X 账号"}
                 </button>
               </div>
             </div>
@@ -1955,16 +2504,28 @@ export function OmniChannelConsolePage(): React.JSX.Element {
               <div className="card-meta">
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span className="p-glyph in">in</span>
-                  <strong style={{ fontSize: "var(--text-md)" }}>LinkedIn (预留适配器)</strong>
+                  <strong style={{ fontSize: "var(--text-md)" }}>
+                    LinkedIn (官方 OAuth 2.0)
+                  </strong>
                 </div>
                 <span
-                  className={`leaf-badge ${linkedinAdapter?.hasCredentials ? "posted" : "queued"}`}
+                  className={`leaf-badge ${
+                    linkedinAdapter?.credentialStatus === "connected"
+                      ? "posted"
+                      : linkedinAdapter?.credentialStatus === "consumer_only"
+                        ? "review"
+                        : "queued"
+                  }`}
                 >
-                  {linkedinAdapter?.hasCredentials ? "CONNECTED" : "PLUGIN READY"}
+                  {linkedinAdapter?.credentialStatus === "connected"
+                    ? "CONNECTED"
+                    : linkedinAdapter?.credentialStatus === "consumer_only"
+                      ? "READY TO AUTH"
+                      : "SANDBOX"}
                 </span>
               </div>
               <p style={{ fontSize: "var(--text-xs)", color: "var(--fg-secondary)" }}>
-                支持个人 Profile 与公司主页长帖发布。可配置将 X 高互动/高分推文自动扩写为职场深度帖。
+                官方 LinkedIn OAuth 2.0 一键网页跳转授权（OpenID Connect + w_member_social），支持自动刷新令牌与 3,000 字职场深度帖分发。
               </p>
               <div
                 className="item-card"
@@ -1974,37 +2535,123 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                   color: "var(--fg-muted)",
                 }}
               >
-                <div>认证方式: LinkedIn OAuth 2.0 (w_member_social)</div>
-                <div>校验规则: 3,000 chars · 支持文章外链卡片</div>
-                <div>默认排期: 工作日 09:00 / 17:30</div>
+                <div>
+                  绑定账号:{" "}
+                  <strong style={{ color: "var(--fg-primary)" }}>
+                    {linkedinAdapter?.handle || "Angus Dev"}
+                  </strong>
+                </div>
+                <div>官方授权端点: https://www.linkedin.com/oauth/v2/authorization</div>
+                <div>
+                  授权状态:{" "}
+                  <span
+                    style={{
+                      color:
+                        linkedinAdapter?.credentialStatus === "connected"
+                          ? "var(--accent-green)"
+                          : linkedinAdapter?.credentialStatus === "consumer_only"
+                            ? "var(--accent-amber)"
+                            : "var(--fg-secondary)",
+                    }}
+                  >
+                    {linkedinAdapter?.credentialStatus === "connected"
+                      ? "✓ OAuth 2.0 令牌已 AES-256-GCM 加密绑定（自动续期）"
+                      : linkedinAdapter?.credentialStatus === "consumer_only"
+                        ? "Client ID 已就绪 · 点击下方一键跳转 LinkedIn 真实授权页"
+                        : "本地沙盒模拟模式 · 点击下方「连接 LinkedIn 账号」绑定真实账号"}
+                  </span>
+                </div>
+                {linkedinAdapter?.lastError && (
+                  <div style={{ color: "var(--accent-amber)", marginTop: "2px" }}>
+                    最近提示: {linkedinAdapter.lastError}
+                  </div>
+                )}
               </div>
-              <button
-                type="button"
-                className="leaf-btn primary"
-                style={{ height: "32px", fontSize: "var(--text-xs)" }}
-                onClick={() => openAdapterConfigModal("linkedin")}
-              >
-                连接 LinkedIn 账号
-              </button>
+              <div style={{ display: "flex", gap: "8px" }}>
+                {linkedinAdapter?.credentialStatus === "connected" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => handleTestPlatformConnection("linkedin")}
+                  >
+                    测试连通性
+                  </button>
+                ) : linkedinAdapter?.credentialStatus === "consumer_only" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 0.9, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => openAdapterConfigModal("linkedin")}
+                  >
+                    修改密钥
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={async () => {
+                      if (linkedinQueued[0]) {
+                        await handlePublishTaskNow(linkedinQueued[0].id);
+                      } else {
+                        notify("待发队列暂无 LinkedIn 任务，请先新建一条内容");
+                      }
+                    }}
+                  >
+                    沙盒试发
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="leaf-btn primary"
+                  style={{ flex: 1.3, height: "32px", fontSize: "var(--text-xs)" }}
+                  disabled={isBusy}
+                  onClick={() =>
+                    linkedinAdapter?.credentialStatus === "consumer_only"
+                      ? handleStartSocialOAuthRedirect("linkedin", false)
+                      : openAdapterConfigModal("linkedin")
+                  }
+                >
+                  {linkedinAdapter?.credentialStatus === "connected"
+                    ? "管理 / 重新连接 LinkedIn"
+                    : linkedinAdapter?.credentialStatus === "consumer_only"
+                      ? "↗ 立即跳转 LinkedIn 官方授权"
+                      : "↗ 连接 LinkedIn 账号"}
+                </button>
+              </div>
             </div>
 
-            {/* Adapter 3: Threads / Bluesky */}
+            {/* Adapter 3: Meta Threads */}
             <div className={`adapter-card ${threadsAdapter?.hasCredentials ? "active" : ""}`}>
               <div className="card-meta">
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span className="p-glyph th">@</span>
                   <strong style={{ fontSize: "var(--text-md)" }}>
-                    Threads / Bluesky (预留适配器)
+                    Meta Threads (官方 OAuth 2.0)
                   </strong>
                 </div>
                 <span
-                  className={`leaf-badge ${threadsAdapter?.hasCredentials ? "posted" : "queued"}`}
+                  className={`leaf-badge ${
+                    threadsAdapter?.credentialStatus === "connected"
+                      ? "posted"
+                      : threadsAdapter?.credentialStatus === "consumer_only"
+                        ? "review"
+                        : "queued"
+                  }`}
                 >
-                  {threadsAdapter?.hasCredentials ? "CONNECTED" : "PLUGIN READY"}
+                  {threadsAdapter?.credentialStatus === "connected"
+                    ? "CONNECTED"
+                    : threadsAdapter?.credentialStatus === "consumer_only"
+                      ? "READY TO AUTH"
+                      : "SANDBOX"}
                 </span>
               </div>
               <p style={{ fontSize: "var(--text-xs)", color: "var(--fg-secondary)" }}>
-                短内容社交平台零成本同步分发。支持与 X 队列错峰 15 分钟自动镜像或微调语气发布。
+                官方 Meta Threads Graph API 一键网页跳转授权，回调自动升级 60 天长效令牌并在到期前自动静默续期。
               </p>
               <div
                 className="item-card"
@@ -2014,18 +2661,94 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                   color: "var(--fg-muted)",
                 }}
               >
-                <div>认证方式: Meta Threads API / AT Protocol</div>
-                <div>校验规则: 500 chars (Threads) / 300 chars (Bsky)</div>
-                <div>同步模式: 镜像 X 推文并去除 #Hashtag 堆砌</div>
+                <div>
+                  绑定账号:{" "}
+                  <strong style={{ color: "var(--fg-primary)" }}>
+                    {threadsAdapter?.handle || "@angus_threads"}
+                  </strong>
+                </div>
+                <div>官方授权端点: https://www.threads.com/oauth/authorize</div>
+                <div>
+                  授权状态:{" "}
+                  <span
+                    style={{
+                      color:
+                        threadsAdapter?.credentialStatus === "connected"
+                          ? "var(--accent-green)"
+                          : threadsAdapter?.credentialStatus === "consumer_only"
+                            ? "var(--accent-amber)"
+                            : "var(--fg-secondary)",
+                    }}
+                  >
+                    {threadsAdapter?.credentialStatus === "connected"
+                      ? "✓ 60 天长效令牌已加密绑定（到期前 7 天自动续期）"
+                      : threadsAdapter?.credentialStatus === "consumer_only"
+                        ? "Threads App ID 已就绪 · 点击下方一键跳转 Threads 真实授权页"
+                        : "本地沙盒模拟模式 · 点击下方「连接 Threads 账号」绑定真实账号"}
+                  </span>
+                </div>
+                {threadsAdapter?.lastError && (
+                  <div style={{ color: "var(--accent-amber)", marginTop: "2px" }}>
+                    最近提示: {threadsAdapter.lastError}
+                  </div>
+                )}
               </div>
-              <button
-                type="button"
-                className="leaf-btn primary"
-                style={{ height: "32px", fontSize: "var(--text-xs)" }}
-                onClick={() => openAdapterConfigModal("threads")}
-              >
-                连接 Threads / Bluesky
-              </button>
+              <div style={{ display: "flex", gap: "8px" }}>
+                {threadsAdapter?.credentialStatus === "connected" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => handleTestPlatformConnection("threads")}
+                  >
+                    测试连通性
+                  </button>
+                ) : threadsAdapter?.credentialStatus === "consumer_only" ? (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 0.9, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={() => openAdapterConfigModal("threads")}
+                  >
+                    修改密钥
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="leaf-btn"
+                    style={{ flex: 1, height: "32px", fontSize: "var(--text-xs)" }}
+                    disabled={isBusy}
+                    onClick={async () => {
+                      if (threadsQueued[0]) {
+                        await handlePublishTaskNow(threadsQueued[0].id);
+                      } else {
+                        notify("待发队列暂无 Threads 任务，请先新建一条内容");
+                      }
+                    }}
+                  >
+                    沙盒试发
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="leaf-btn primary"
+                  style={{ flex: 1.3, height: "32px", fontSize: "var(--text-xs)" }}
+                  disabled={isBusy}
+                  onClick={() =>
+                    threadsAdapter?.credentialStatus === "consumer_only"
+                      ? handleStartSocialOAuthRedirect("threads", false)
+                      : openAdapterConfigModal("threads")
+                  }
+                >
+                  {threadsAdapter?.credentialStatus === "connected"
+                    ? "管理 / 重新连接 Threads"
+                    : threadsAdapter?.credentialStatus === "consumer_only"
+                      ? "↗ 立即跳转 Threads 官方授权"
+                      : "↗ 连接 Threads 账号"}
+                </button>
+              </div>
             </div>
 
             {/* Adapter 4: Telegram Channel */}
@@ -2040,15 +2763,15 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                 <span className="leaf-badge generated">EXTENSIBLE</span>
               </div>
               <p style={{ fontSize: "var(--text-xs)", color: "var(--fg-secondary)" }}>
-                通过 Bot Token 同步推送至 TG 资讯频道或社群，适合科技/Crypto/AI 快讯类账号双端沉淀粉丝。
+                通过 Bot Webhook 同步推送至 TG 资讯频道或社群，适合科技/Crypto/AI 快讯类账号双端沉淀粉丝。
               </p>
               <button
                 type="button"
                 className="leaf-btn"
                 style={{ height: "32px", fontSize: "var(--text-xs)", marginTop: "auto" }}
-                onClick={() => openAdapterConfigModal("threads")}
+                onClick={() => openAdapterConfigModal("bluesky")}
               >
-                配置 Bot Token
+                配置 Bot Webhook
               </button>
             </div>
 
@@ -2103,7 +2826,7 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                     ? `OMNI-POST #${activePostId.slice(0, 4).toUpperCase()} · 一源多端改写与排期`
                     : "OMNI-POST · 新建一源多端改写与排期"}
                 </span>
-                <span className="leaf-badge queued">已勾选 {checkedDrawerCount} 个目标平台</span>
+                <span className="leaf-badge queued">已启用 {checkedDrawerCount} 个目标平台</span>
               </div>
               <button
                 type="button"
@@ -2163,11 +2886,11 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                 />
               </div>
 
-              {/* Target Platform Matrix (Check to publish, click card to preview/edit) */}
+              {/* Target Platform Matrix (Switch to toggle platform, click card to preview/edit) */}
               <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                 <div className="field-label">
                   <span>选择分发平台与专属版本（每个平台独立字数校验与错峰时间）</span>
-                  <span className="field-hint">点击卡片切换预览 · 点击勾选框启停</span>
+                  <span className="field-hint">点击卡片切换编辑 · 滑动开关启用或关闭</span>
                 </div>
 
                 <div className="target-channels">
@@ -2225,19 +2948,20 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                         }}
                       >
                         <div className="card-meta">
-                          <span
+                          <div
                             style={{
-                              color: isChecked ? "var(--fg-primary)" : "var(--fg-muted)",
-                              fontWeight: isChecked ? 700 : 500,
                               display: "inline-flex",
                               alignItems: "center",
-                              gap: "4px",
+                              gap: "6px",
                             }}
                           >
-                            <span
-                              role="checkbox"
+                            <button
+                              type="button"
+                              role="switch"
                               aria-checked={isChecked}
-                              tabIndex={0}
+                              aria-label={`启用 ${item.label}`}
+                              className="leaf-switch"
+                              data-checked={isChecked ? "true" : "false"}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setSelectedPlatforms((p) => ({
@@ -2256,10 +2980,17 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                                 }
                               }}
                             >
-                              {isChecked ? "✓" : "☐"}
+                              <span className="leaf-switch-thumb" />
+                            </button>
+                            <span
+                              style={{
+                                color: isChecked ? "var(--fg-primary)" : "var(--fg-muted)",
+                                fontWeight: isChecked ? 700 : 500,
+                              }}
+                            >
+                              {item.label}
                             </span>
-                            <span>{item.label}</span>
-                          </span>
+                          </div>
                           {isChecked ? (
                             <span className="leaf-badge queued">
                               {item.time === "OFF" ? "18:00" : item.time}
@@ -2625,74 +3356,326 @@ export function OmniChannelConsolePage(): React.JSX.Element {
               </div>
             </div>
 
-            {editingAdapterPlatform === "x" ? (
-              <>
-                <div className="field">
-                  <label className="field-label">
-                    <span>1. API Key (Consumer Key)</span>
-                    <span className="field-hint">OAuth 1.0a 永不过期</span>
-                  </label>
-                  <div className="input-box">
-                    <input
-                      className="input-raw"
-                      type="password"
-                      value={xOauthApiKey}
-                      onChange={(e) => setXOauthApiKey(e.target.value)}
-                      placeholder="X Developer Portal → Consumer Keys → API Key"
-                    />
-                  </div>
-                </div>
+            {editingAdapterPlatform === "x" ||
+            editingAdapterPlatform === "linkedin" ||
+            editingAdapterPlatform === "threads" ? (
+              (() => {
+                const isX = editingAdapterPlatform === "x";
+                const isLinkedin = editingAdapterPlatform === "linkedin";
+                const socialLabel = isX ? "X" : isLinkedin ? "LinkedIn" : "Threads";
+                const socialAdapter = isX
+                  ? xAdapter
+                  : isLinkedin
+                    ? linkedinAdapter
+                    : threadsAdapter;
+                const realAuthorizeEndpoint = isX
+                  ? "https://x.com/i/oauth2/authorize"
+                  : isLinkedin
+                    ? "https://www.linkedin.com/oauth/v2/authorization"
+                    : "https://www.threads.com/oauth/authorize";
+                const devPortalUrl = isX
+                  ? "https://developer.x.com/en/portal/dashboard"
+                  : isLinkedin
+                    ? "https://www.linkedin.com/developers/apps"
+                    : "https://developers.facebook.com/apps";
+                const callbackPath = `/api/${editingAdapterPlatform}/callback`;
+                const callbackFull =
+                  typeof window !== "undefined"
+                    ? `${window.location.origin}${callbackPath}`
+                    : `http://localhost:5173${callbackPath}`;
 
-                <div className="field">
-                  <label className="field-label">
-                    <span>2. API Key Secret (Consumer Secret)</span>
-                    <span className="field-hint">AES-256-GCM</span>
-                  </label>
-                  <div className="input-box">
-                    <input
-                      className="input-raw"
-                      type="password"
-                      value={xOauthApiSecret}
-                      onChange={(e) => setXOauthApiSecret(e.target.value)}
-                      placeholder="X Developer Portal → Consumer Keys → API Secret"
-                    />
-                  </div>
-                </div>
+                return (
+                  <>
+                    <div
+                      className="item-card"
+                      style={{
+                        background: "var(--bg-input)",
+                        padding: "10px 12px",
+                        gap: "6px",
+                        fontSize: "11px",
+                        color: "var(--fg-secondary)",
+                        borderColor: "var(--accent-blue-border)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "8px",
+                        }}
+                      >
+                        <span style={{ fontWeight: 600, color: "var(--fg-primary)" }}>
+                          方式 A（推荐）：一键跳转 {socialLabel} 官方真实授权页 (OAuth 2.0
+                          {isX ? " + PKCE" : ""})
+                        </span>
+                        <a
+                          href={devPortalUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            color: "var(--accent-blue-bright)",
+                            textDecoration: "underline",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          打开 {socialLabel} 开发者后台 ↗
+                        </a>
+                      </div>
+                      <div>
+                        官方授权端点:{" "}
+                        <code
+                          style={{
+                            background: "rgba(255,255,255,0.06)",
+                            padding: "1px 5px",
+                            borderRadius: "4px",
+                            color: "var(--fg-primary)",
+                          }}
+                        >
+                          {realAuthorizeEndpoint}
+                        </code>
+                      </div>
+                      {isX ? (
+                        <div>
+                          1. 在 X Developer Portal → <strong>User authentication settings</strong>{" "}
+                          开启 <strong>OAuth 2.0 (Read and write)</strong>，在{" "}
+                          <strong>Keys and Tokens</strong> 复制 <strong>OAuth 2.0 Client ID</strong>
+                          （2026-12-01 起 X 已停用新应用 OAuth 1.0a）
+                        </div>
+                      ) : isLinkedin ? (
+                        <div>
+                          1. 在 LinkedIn Developer Portal → <strong>Products</strong> 启用{" "}
+                          <strong>Share on LinkedIn</strong> 与{" "}
+                          <strong>Sign In with LinkedIn using OpenID Connect</strong>
+                        </div>
+                      ) : (
+                        <div>
+                          1. 在 Meta Developer Portal →{" "}
+                          <strong>Access the Threads API → Settings</strong> 复制专属{" "}
+                          <strong>Threads App ID &amp; Secret</strong>
+                        </div>
+                      )}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "6px",
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span>2. Callback / Redirect URI 填入:</span>
+                        <code
+                          style={{
+                            background: "rgba(255,255,255,0.06)",
+                            padding: "2px 6px",
+                            borderRadius: "4px",
+                            color: "var(--accent-blue-bright)",
+                          }}
+                        >
+                          {callbackFull}
+                        </code>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(callbackFull);
+                            notify(`已复制回调地址: ${callbackFull}`);
+                          }}
+                        >
+                          复制
+                        </button>
+                      </div>
+                      {socialAdapter?.hasConsumerKeys && (
+                        <div style={{ color: "var(--accent-green)", fontWeight: 600 }}>
+                          ✓ 数据库已加密保存您的{" "}
+                          {isX
+                            ? "X OAuth 2.0 Client ID"
+                            : isLinkedin
+                              ? "LinkedIn Client ID & Secret"
+                              : "Threads App ID & Secret"}
+                          （下方留空可直接复用并跳转真实授权页）
+                        </div>
+                      )}
+                    </div>
 
-                <div className="field">
-                  <label className="field-label">
-                    <span>3. Access Token (需开启 Read and Write 权限后生成)</span>
-                  </label>
-                  <div className="input-box">
-                    <input
-                      className="input-raw"
-                      type="password"
-                      value={xOauthAccessToken}
-                      onChange={(e) => setXOauthAccessToken(e.target.value)}
-                      placeholder="Authentication Tokens → Access Token"
-                    />
-                  </div>
-                </div>
+                    <div className="field">
+                      <label className="field-label">
+                        <span>
+                          {isX
+                            ? "1. X OAuth 2.0 Client ID"
+                            : isLinkedin
+                              ? "1. LinkedIn Client ID"
+                              : "1. Threads App ID"}
+                        </span>
+                        <span className="field-hint">
+                          {socialAdapter?.hasConsumerKeys ? "已保存 · 留空自动复用" : "必填"}
+                        </span>
+                      </label>
+                      <div className="input-box">
+                        <input
+                          className="input-raw"
+                          type="password"
+                          value={oauth2ClientId}
+                          onChange={(e) => setOauth2ClientId(e.target.value)}
+                          placeholder={
+                            socialAdapter?.hasConsumerKeys
+                              ? "••••••••（已加密保存，如需更换请重新粘贴）"
+                              : isX
+                                ? "X Developer Portal → Keys and Tokens → OAuth 2.0 Client ID"
+                                : isLinkedin
+                                  ? "LinkedIn Developer Portal → Auth → Client ID"
+                                  : "Threads API Settings → Threads App ID"
+                          }
+                        />
+                      </div>
+                    </div>
 
-                <div className="field">
-                  <label className="field-label">
-                    <span>4. Access Token Secret</span>
-                  </label>
-                  <div className="input-box">
-                    <input
-                      className="input-raw"
-                      type="password"
-                      value={xOauthAccessSecret}
-                      onChange={(e) => setXOauthAccessSecret(e.target.value)}
-                      placeholder="Authentication Tokens → Access Token Secret"
-                    />
-                  </div>
-                </div>
-              </>
+                    <div className="field">
+                      <label className="field-label">
+                        <span>
+                          {isX
+                            ? "2. X OAuth 2.0 Client Secret"
+                            : isLinkedin
+                              ? "2. LinkedIn Client Secret"
+                              : "2. Threads App Secret"}
+                        </span>
+                        <span className="field-hint">
+                          {isX ? "Web App 填写 · Native/Public PKCE 可留空" : "AES-256-GCM"}
+                        </span>
+                      </label>
+                      <div className="input-box">
+                        <input
+                          className="input-raw"
+                          type="password"
+                          value={oauth2ClientSecret}
+                          onChange={(e) => setOauth2ClientSecret(e.target.value)}
+                          placeholder={
+                            socialAdapter?.hasConsumerKeys
+                              ? "••••••••（已加密保存，如需更换请重新粘贴）"
+                              : isX
+                                ? "Confidential Web App 填入 Client Secret（Public App 可留空）"
+                                : isLinkedin
+                                  ? "LinkedIn Developer Portal → Auth → Primary Client Secret"
+                                  : "Threads API Settings → Threads App Secret"
+                          }
+                        />
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", gap: "8px" }}>
+                      <button
+                        type="button"
+                        className="leaf-btn primary"
+                        style={{ flex: 1.5, height: "36px", fontWeight: 700 }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleStartSocialOAuthRedirect(editingAdapterPlatform, false)
+                        }
+                      >
+                        {isBusy
+                          ? `正在生成 ${socialLabel} 真实授权请求...`
+                          : `↗ 跳转 ${socialLabel} 官方网页一键授权`}
+                      </button>
+                      <button
+                        type="button"
+                        className="leaf-btn"
+                        style={{ flex: 1, height: "36px", fontSize: "var(--text-xs)" }}
+                        disabled={isBusy}
+                        onClick={() =>
+                          handleStartSocialOAuthRedirect(editingAdapterPlatform, true)
+                        }
+                        title={`复制真实授权链接到浏览器打开完成 ${socialLabel} 授权`}
+                      >
+                        复制授权链接
+                      </button>
+                    </div>
+
+                    {xGeneratedAuthUrl && (
+                      <div
+                        style={{
+                          fontSize: "11px",
+                          color: "var(--accent-green)",
+                          wordBreak: "break-all",
+                        }}
+                      >
+                        真实授权链接已就绪（{realAuthorizeEndpoint}）：{" "}
+                        <a
+                          href={xGeneratedAuthUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            color: "var(--accent-blue-bright)",
+                            textDecoration: "underline",
+                          }}
+                        >
+                          点击在新窗口打开 {socialLabel} 官方授权页 ↗
+                        </a>
+                      </div>
+                    )}
+
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      style={{ alignSelf: "flex-start" }}
+                      onClick={() => setShowXManualTokens((v) => !v)}
+                    >
+                      {showXManualTokens
+                        ? "▾ 收起手动填入 Access Token"
+                        : `▸ 方式 B（高级可选）：已有 ${socialLabel} Access Token？直接手填`}
+                    </button>
+
+                    {showXManualTokens && (
+                      <>
+                        <div className="field">
+                          <label className="field-label">
+                            <span>3. {socialLabel} OAuth 2.0 Access Token</span>
+                          </label>
+                          <div className="input-box">
+                            <input
+                              className="input-raw"
+                              type="password"
+                              value={oauth2ManualToken}
+                              onChange={(e) => setOauth2ManualToken(e.target.value)}
+                              placeholder={`粘贴已获取的 ${socialLabel} OAuth 2.0 Access Token`}
+                            />
+                          </div>
+                        </div>
+
+                        {!isX && (
+                          <div className="field">
+                            <label className="field-label">
+                              <span>
+                                4.{" "}
+                                {isLinkedin
+                                  ? "Member ID / Person URN (可选)"
+                                  : "Threads User ID (可选)"}
+                              </span>
+                              <span className="field-hint">留空可自动识别</span>
+                            </label>
+                            <div className="input-box">
+                              <input
+                                className="input-raw"
+                                type="text"
+                                value={oauth2ExternalUserId}
+                                onChange={(e) => setOauth2ExternalUserId(e.target.value)}
+                                placeholder={
+                                  isLinkedin
+                                    ? "留空将在测试连通/发帖时自动通过 /v2/userinfo 拉取"
+                                    : "留空将在测试连通/发帖时自动通过 /v1.0/me 拉取"
+                                }
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    )}
+                  </>
+                );
+              })()
             ) : (
               <div className="field">
                 <label className="field-label">
-                  <span>OAuth 2.0 Bearer Token / Webhook URL</span>
+                  <span>Webhook Endpoint URL / API Token</span>
                   <span className="field-hint">AES-256-GCM</span>
                 </label>
                 <div className="input-box">
@@ -2701,7 +3684,7 @@ export function OmniChannelConsolePage(): React.JSX.Element {
                     type="password"
                     value={adapterTokenInput}
                     onChange={(e) => setAdapterTokenInput(e.target.value)}
-                    placeholder="粘贴真实 API Token 或 https:// Webhook 地址（留空保持原密钥）"
+                    placeholder="粘贴 https:// Webhook 地址或第三方 API Token（留空保持原密钥）"
                   />
                 </div>
               </div>
@@ -2725,25 +3708,357 @@ export function OmniChannelConsolePage(): React.JSX.Element {
               <span>启用该渠道参与自动排期分发</span>
             </label>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "4px" }}>
-              <button
-                type="button"
-                className="leaf-btn"
-                style={{ padding: "0 14px" }}
-                onClick={() => setEditingAdapterPlatform(null)}
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                className="leaf-btn primary"
-                style={{ padding: "0 16px" }}
-                disabled={isBusy}
-              >
-                加密保存凭据
-              </button>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: "8px", marginTop: "4px" }}>
+              <div>
+                {data.adapters.find((a) => a.platform === editingAdapterPlatform)?.hasCredentials && (
+                  <button
+                    type="button"
+                    className="leaf-btn danger"
+                    style={{ padding: "0 12px" }}
+                    disabled={isBusy}
+                    onClick={() => handleDisconnectAdapter(editingAdapterPlatform)}
+                  >
+                    清除已存凭据
+                  </button>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="leaf-btn"
+                  style={{ padding: "0 14px" }}
+                  onClick={() => setEditingAdapterPlatform(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="leaf-btn primary"
+                  style={{ padding: "0 16px" }}
+                  disabled={isBusy}
+                >
+                  加密保存凭据
+                </button>
+              </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* =====================================================================
+          ACCOUNT VAULT & MULTI-ACCOUNT ISOLATION MODAL
+         ===================================================================== */}
+      {isAccountModalOpen && (
+        <div
+          className="backdrop"
+          style={{ alignItems: "center", justifyContent: "center" }}
+          onClick={() => setIsAccountModalOpen(false)}
+        >
+          <div
+            className="sidebar"
+            style={{
+              width: "min(560px, 94vw)",
+              maxHeight: "88vh",
+              overflowY: "auto",
+              padding: "20px",
+              gap: "14px",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="section-heading accent-blue">
+              <span>
+                👤 账号保险箱与数据隔离 · {data.currentUser.name}
+              </span>
+              <button
+                type="button"
+                className="mini-btn"
+                onClick={() => setIsAccountModalOpen(false)}
+              >
+                ESC ✕
+              </button>
+            </div>
+
+            {/* 1. Saved Vault Summary for Current Account */}
+            <div
+              className="item-card"
+              style={{
+                background: "var(--bg-input)",
+                padding: "12px",
+                gap: "8px",
+                borderColor: "var(--accent-blue-border)",
+              }}
+            >
+              <div className="card-meta">
+                <strong style={{ color: "var(--fg-primary)", fontSize: "var(--text-xs)" }}>
+                  当前账号已持久化保存的数据（按 user_id 物理隔离 · AES-256-GCM 加密）
+                </strong>
+                <span className="leaf-badge published">
+                  {data.currentUser.isOwner ? "OWNER 主账号" : "ISOLATED 独立成员"}
+                </span>
+              </div>
+
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "1fr 1fr",
+                  gap: "8px",
+                  fontSize: "11px",
+                }}
+              >
+                <div className="item-card" style={{ padding: "8px 10px", gap: "4px" }}>
+                  <div style={{ color: "var(--fg-muted)" }}>AI 接口与 API Key</div>
+                  <div style={{ fontWeight: 600, color: data.aiSettings.hasApiKey ? "var(--accent-green)" : "var(--accent-amber)" }}>
+                    {data.aiSettings.hasApiKey ? "● 已加密保存" : "○ 未保存 Key"} · {data.aiSettings.model}
+                  </div>
+                  <div style={{ color: "var(--fg-muted)", fontSize: "10px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {data.aiSettings.baseUrl} ({data.aiSettings.keySource})
+                  </div>
+                </div>
+
+                <div className="item-card" style={{ padding: "8px 10px", gap: "4px" }}>
+                  <div style={{ color: "var(--fg-muted)" }}>排期与个人偏好设置</div>
+                  <div style={{ fontWeight: 600, color: "var(--accent-green)" }}>
+                    ● 已保存 · {lang === "zh" ? "中文" : "EN"} · 阈值 ≥{minScoreThreshold}分
+                  </div>
+                  <div style={{ color: "var(--fg-muted)", fontSize: "10px" }}>
+                    间隔 {xIntervalMin}–{xIntervalMax}m · Cron {cronSchedule}
+                  </div>
+                </div>
+
+                {(["x", "linkedin", "threads"] as const).map((plat) => {
+                  const adp = data.adapters.find((a) => a.platform === plat);
+                  const platTitle =
+                    plat === "x"
+                      ? "𝕏 Twitter (OAuth 1.0a)"
+                      : plat === "linkedin"
+                        ? "in LinkedIn (OAuth 2.0)"
+                        : "@ Threads (OAuth 2.0)";
+                  return (
+                    <div key={plat} className="item-card" style={{ padding: "8px 10px", gap: "4px" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span style={{ color: "var(--fg-muted)" }}>{platTitle}</span>
+                        <button
+                          type="button"
+                          className="mini-btn"
+                          onClick={() => {
+                            setIsAccountModalOpen(false);
+                            openAdapterConfigModal(plat);
+                          }}
+                        >
+                          配置
+                        </button>
+                      </div>
+                      <div
+                        style={{
+                          fontWeight: 600,
+                          color:
+                            adp?.credentialStatus === "connected"
+                              ? "var(--accent-green)"
+                              : adp?.credentialStatus === "consumer_only"
+                                ? "var(--accent-amber)"
+                                : "var(--fg-secondary)",
+                        }}
+                      >
+                        {adp?.credentialStatus === "connected"
+                          ? `● 已授权 ${adp.handle}`
+                          : adp?.credentialStatus === "consumer_only"
+                            ? "◐ 已存应用密钥 · 待网页授权"
+                            : "○ 未绑定凭据"}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                <div className="item-card" style={{ padding: "8px 10px", gap: "4px" }}>
+                  <div style={{ color: "var(--fg-muted)" }}>独立内容与 R2 媒体库</div>
+                  <div style={{ fontWeight: 600, color: "var(--fg-primary)" }}>
+                    {data.metrics.totalPosts} 条母帖 · 今日已发 {data.metrics.publishedTasks} 条
+                  </div>
+                  <div style={{ color: "var(--fg-muted)", fontSize: "10px" }}>
+                    仅当前登录账号可见与调度
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* 2. Update Current Account Display Name & Password */}
+            <form
+              onSubmit={handleSaveAccountProfile}
+              className="settings-group"
+              style={{ gap: "10px" }}
+            >
+              <div className="section-heading">
+                <span>个人账号资料与密码 ({data.currentUser.email})</span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+                <div className="field">
+                  <label className="field-label">
+                    <span>账号显示名称 (支持直接作为登录名)</span>
+                  </label>
+                  <div className="input-box">
+                    <input
+                      className="input-raw"
+                      type="text"
+                      required
+                      value={profileNameInput}
+                      onChange={(e) => setProfileNameInput(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="field">
+                  <label className="field-label">
+                    <span>修改登录密码 (可选)</span>
+                  </label>
+                  <div className="input-box">
+                    <input
+                      className="input-raw"
+                      type="password"
+                      placeholder="留空保持当前密码不变"
+                      value={profileNewPassword}
+                      onChange={(e) => setProfileNewPassword(e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                <button
+                  type="button"
+                  className="leaf-btn danger"
+                  onClick={() =>
+                    authClient.signOut({
+                      fetchOptions: {
+                        onSuccess: () => {
+                          window.location.href = "/login";
+                        },
+                      },
+                    })
+                  }
+                >
+                  退出当前账号
+                </button>
+                <button
+                  type="submit"
+                  className="leaf-btn primary"
+                  style={{ padding: "0 16px" }}
+                  disabled={isBusy}
+                >
+                  保存账号资料
+                </button>
+              </div>
+            </form>
+
+            {/* 3. Primary Owner: Provision Additional Isolated Sub-Accounts */}
+            {data.currentUser.isOwner && (
+              <div className="settings-group" style={{ gap: "10px" }}>
+                <div className="section-heading">
+                  <span>多账号白名单管理（关闭公开注册 · 账号间 100% 数据隔离）</span>
+                  <span style={{ fontSize: "10px", color: "var(--fg-muted)" }}>
+                    共 {data.authorizedUsers.length} 个授权账号
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                  {data.authorizedUsers.map((u) => (
+                    <div
+                      key={u.id}
+                      className="item-card"
+                      style={{
+                        padding: "8px 10px",
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                      }}
+                    >
+                      <div style={{ fontSize: "11px" }}>
+                        <strong>{u.name}</strong>{" "}
+                        <span style={{ color: "var(--fg-muted)" }}>({u.email})</span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        {u.isOwner ? (
+                          <span className="leaf-badge queued">主管理员</span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="mini-btn"
+                            style={{ color: "var(--accent-red)" }}
+                            disabled={isBusy}
+                            onClick={() => handleDeleteSubAccount(u.id, u.email)}
+                          >
+                            移除账号
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <form
+                  onSubmit={handleAddSubAccount}
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1.3fr 1fr auto",
+                    gap: "6px",
+                    alignItems: "end",
+                  }}
+                >
+                  <div className="field">
+                    <label className="field-label">
+                      <span>账号名</span>
+                    </label>
+                    <div className="input-box">
+                      <input
+                        className="input-raw"
+                        type="text"
+                        required
+                        placeholder="例如 team2"
+                        value={subUserNameInput}
+                        onChange={(e) => setSubUserNameInput(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>登录邮箱</span>
+                    </label>
+                    <div className="input-box">
+                      <input
+                        className="input-raw"
+                        type="email"
+                        required
+                        placeholder="member@example.com"
+                        value={subUserEmailInput}
+                        onChange={(e) => setSubUserEmailInput(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">
+                      <span>初始密码</span>
+                    </label>
+                    <div className="input-box">
+                      <input
+                        className="input-raw"
+                        type="password"
+                        required
+                        minLength={6}
+                        placeholder="至少 6 位"
+                        value={subUserPasswordInput}
+                        onChange={(e) => setSubUserPasswordInput(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <button
+                    type="submit"
+                    className="leaf-btn primary"
+                    style={{ height: "32px", padding: "0 12px" }}
+                    disabled={isBusy}
+                  >
+                    ＋ 开通账号
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

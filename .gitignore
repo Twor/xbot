@@ -22,6 +22,9 @@ x_key
 *.sqlite-wal
 board-*.excalidraw
 
+# Local agent tooling & git worktrees
+.claude/
+
 # OS / Editor
 .DS_Store
 *.log

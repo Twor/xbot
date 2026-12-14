@@ -104,16 +104,16 @@ export function LoginPage(): React.JSX.Element {
 
           <div className="field">
             <label className="field-label" htmlFor="email-input">
-              <span>管理员邮箱 (Allowlist)</span>
+              <span>授权账号 / 邮箱</span>
             </label>
             <div className="input-box">
               <input
                 id="email-input"
                 className="input-raw"
-                type="email"
+                type="text"
                 required
-                autoComplete="email"
-                placeholder="admin@example.com"
+                autoComplete="username"
+                placeholder="账号名或授权邮箱"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
               />
@@ -122,7 +122,7 @@ export function LoginPage(): React.JSX.Element {
 
           <div className="field">
             <label className="field-label" htmlFor="password-input">
-              <span>管理员密码</span>
+              <span>登录密码</span>
             </label>
             <div className="input-box">
               <input
@@ -139,7 +139,7 @@ export function LoginPage(): React.JSX.Element {
           </div>
 
           <div style={{ fontSize: "11px", color: "var(--fg-muted)", lineHeight: 1.4, marginTop: "2px" }}>
-            仅允许在 <code style={{ color: "var(--accent-blue-bright)" }}>.dev.vars</code> 配置的白名单邮箱与密码登录。公共注册接口已严格熔断。
+            系统已开启<strong style={{ color: "var(--fg-secondary)" }}>多账号数据完全隔离</strong>并关闭公开注册，仅限已授权账号登录。
           </div>
 
           <button
